@@ -180,8 +180,34 @@ class BrowserSession:
         self.slot, self.interactive = slot, interactive
         _LOGGER.info("Sign-in browser started for %s account", slot)
 
+    async def _devtools(self, method: str, params: dict | None = None):
+        import aiohttp
+
+        async with aiohttp.ClientSession() as s:
+            async with s.get(f"http://127.0.0.1:{DEVTOOLS_PORT}/json/version",
+                             timeout=aiohttp.ClientTimeout(total=5)) as r:
+                ws_url = (await r.json(content_type=None))["webSocketDebuggerUrl"]
+            async with s.ws_connect(ws_url, max_msg_size=0) as ws:
+                await ws.send_json({"id": 1, "method": method, "params": params or {}})
+                async for msg in ws:
+                    data = msg.json()
+                    if data.get("id") == 1:
+                        if "error" in data:
+                            raise RuntimeError(data["error"])
+                        return data.get("result")
+        return None
+
     async def stop(self) -> None:
-        """Close Chromium gracefully (so it writes cookies to disk), then the rest."""
+        """Close Chromium the way its own window close does, so it saves the
+        newest cookies to the profile. (A plain kill lost them; the next time
+        the profile opened it sent Google outdated cookies, which Google
+        treats as a stolen session and signs out.)"""
+        if self._chromium and self._chromium.returncode is None:
+            try:
+                await asyncio.wait_for(self._devtools("Browser.close"), 5)
+                await asyncio.wait_for(self._chromium.wait(), 20)
+            except Exception:  # noqa: BLE001 - fall back to a signal
+                pass
         if self._chromium and self._chromium.returncode is None:
             self._chromium.send_signal(signal.SIGTERM)
             try:

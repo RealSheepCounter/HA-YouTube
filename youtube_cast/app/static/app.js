@@ -379,6 +379,10 @@ async function poll() {
 
 // ---------------------------------------------------------------- settings
 async function openSettings() {
+  if (cfg && cfg.can_edit === false) {
+    toast("Only the admins chosen in the add-on's configuration can change settings.");
+    return;
+  }
   $("#settings").hidden = false;
   await Promise.all([loadSettings(), loadDevices()]);
 }
@@ -567,6 +571,7 @@ $("#signinSave").addEventListener("click", async () => {
   poll();
   try {
     cfg = await api("api/settings");
+    $("#settingsBtn").hidden = cfg.can_edit === false;
     if (!cfg.settings.device_uuid) openSettings();  // first run
     if (!cfg.accounts.browse.signed_in) {
       Object.assign(view, { kind: "search", query: "", continuation: null });

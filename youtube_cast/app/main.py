@@ -16,7 +16,7 @@ from . import browser
 from .accounts import SLOTS, Accounts, CookieError, parse_cookies
 from .cast import CastManager
 from .player import Player, item_from_id
-from .settings import PORT, SPONSOR_CATEGORIES, Settings
+from .settings import DATA_DIR, PORT, SPONSOR_CATEGORIES, Settings
 from .streams import Resolver, ffmpeg_args, probe_size
 from .youtube import NeedsAccount, YouTube, make_item
 
@@ -27,6 +27,37 @@ STATIC = Path(__file__).parent / "static"
 INGRESS_IP = "172.30.32.2"   # Home Assistant's ingress proxy
 LOOPBACK = {"127.0.0.1", "::1"}
 DEV = os.environ.get("DEV") == "1"
+
+
+def _load_admins() -> set[str]:
+    """Home Assistant users allowed to change Settings (add-on Configuration
+    tab, `admin_users`). Empty = everyone who can open the panel."""
+    import json
+    try:
+        users = json.loads((DATA_DIR / "options.json").read_text()).get("admin_users") or []
+    except (OSError, ValueError):
+        users = []
+    return {str(u).strip().lower() for u in users if str(u).strip()}
+
+
+ADMINS = _load_admins()
+# Paths (and methods) that change accounts, the TV or settings.
+LOCKED = (("POST", "/api/devices/"), ("POST", "/api/accounts/"), ("DELETE", "/api/accounts/"),
+          ("POST", "/api/signin/"), ("GET", "/vnc/"), ("GET", "/api/diagnostics"))
+# Settings anyone may change: hiding categories and channels from their feed.
+OPEN_SETTINGS = {"hidden_sections", "hidden_channels"}
+
+
+def can_edit(request: web.Request) -> bool:
+    if not ADMINS:
+        return True
+    uid = request.headers.get("X-Remote-User-Id")
+    if not uid:
+        # No HA user: a request from Home Assistant itself (the integration).
+        return request.remote in LOOPBACK
+    names = {uid, request.headers.get("X-Remote-User-Name", ""),
+             request.headers.get("X-Remote-User-Display-Name", "")}
+    return bool({n.strip().lower() for n in names if n} & ADMINS)
 CHUNK = 2 * 1024 * 1024   # bytes per request to YouTube
 PARALLEL = 6              # requests in flight per stream (read-ahead)
 VIDEO_ID_RE = re.compile(r"(?:v=|youtu\.be/|shorts/|live/|embed/)([\w-]{11})|^([\w-]{11})$")
@@ -68,6 +99,9 @@ async def guard(request: web.Request, handler):
         return await handler(request)
     if not DEV and remote != INGRESS_IP and remote not in LOOPBACK:
         raise web.HTTPForbidden(text="Open YouTube Cast from the Home Assistant sidebar.")
+    if any(request.method == m and path.startswith(p) for m, p in LOCKED) and not can_edit(request):
+        return web.json_response({"error": "Only the admins chosen in the add-on's "
+                                           "configuration can change this."}, status=403)
     try:
         return await handler(request)
     except NeedsAccount as exc:
@@ -135,8 +169,14 @@ class App:
             _LOGGER.warning("Saved TV not reachable yet: %s", exc)
 
     async def _keep_accounts_alive(self) -> None:
-        """Every 30 min: rotate cookies, re-check each sign-in, and refresh
-        browser-based sign-ins in the background (every 12 h, or when expired)."""
+        """Every 30 min: re-check each sign-in.
+
+        Browser sign-ins: the account's own Chromium profile is the only thing
+        that ever renews the session (it opens youtube.com in the background
+        every 3 h, or right away if the sign-in stops working). Nothing else
+        may rotate those cookies: two owners of one Google session make
+        Google sign it out. Pasted cookies have no browser, so for them the
+        add-on rotates the cookies itself."""
         await asyncio.sleep(60)
         while True:
             for slot in SLOTS:
@@ -144,12 +184,15 @@ class App:
                     continue
                 try:
                     meta = self.accounts.meta(slot)
-                    stale = time.time() - meta.get("refreshed", meta.get("added", 0)) > 12 * 3600
-                    if (meta.get("method") == "browser" and browser.has_profile(slot)
-                            and (stale or meta.get("status") == "expired")):
-                        await self._refresh_from_browser(slot)
-                    else:
-                        await self.yt.rotate(slot)
+                    by_browser = meta.get("method") == "browser" and browser.has_profile(slot)
+                    stale = time.time() - meta.get("refreshed", meta.get("added", 0)) > 3 * 3600
+                    if by_browser:
+                        ok = await self.yt.check(slot)
+                        if stale or not ok:
+                            await self._refresh_from_browser(slot)
+                            await self.yt.check(slot)
+                        continue
+                    await self.yt.rotate(slot)
                     await self.yt.check(slot)
                 except Exception:  # noqa: BLE001
                     _LOGGER.exception("Account keep-alive failed for %s", slot)
@@ -277,10 +320,14 @@ class App:
             "accounts": self.accounts.info(),
             "browser_signin": browser.available(),
             "sponsor_categories": SPONSOR_CATEGORIES,
+            "can_edit": can_edit(request),
         })
 
     async def save_settings(self, request: web.Request) -> web.Response:
         changes = await request.json()
+        if not can_edit(request) and not set(changes) <= OPEN_SETTINGS:
+            return web.json_response({"error": "Only the admins chosen in the add-on's "
+                                               "configuration can change settings."}, status=403)
         changes.pop("device_uuid", None)
         changes.pop("device_name", None)
         self.settings.update(changes)

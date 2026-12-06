@@ -338,7 +338,8 @@ class YouTube:
             f"{YT}/youtubei/v1/{endpoint}?prettyPrint=false",
             json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=15),
         ) as r:
-            if slot and r.cookies:
+            if slot and r.cookies and self.accounts.meta(slot).get("method") != "browser":
+                # Browser sign-ins are renewed only by their own browser profile.
                 self.accounts.update_cookies(slot, {k: m.value for k, m in r.cookies.items()})
             data = await r.json(content_type=None)
             if r.status >= 400:

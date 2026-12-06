@@ -12,6 +12,8 @@ import asyncio
 import logging
 import os
 import re
+import shutil
+import tempfile
 import time
 
 import aiohttp
@@ -54,6 +56,26 @@ def short_codec(vcodec: str) -> str:
 
 AUTH_HINTS = ("sign in", "age-restricted", "confirm your age", "bot", "login",
               "members", "private")
+
+
+def _private_copy(path: str) -> str:
+    """A throwaway copy of an account's cookies for yt-dlp. yt-dlp saves the
+    cookies it receives back into the file; doing that to the real one gave
+    the session a second, diverging owner, and Google signed it out."""
+    tmpdir = os.path.join(tempfile.gettempdir(), "ytc-cookies")
+    os.makedirs(tmpdir, mode=0o700, exist_ok=True)
+    now = time.time()
+    for name in os.listdir(tmpdir):   # copies from earlier extractions
+        old = os.path.join(tmpdir, name)
+        try:
+            if now - os.path.getmtime(old) > 600:
+                os.remove(old)
+        except OSError:
+            pass
+    fd, tmp = tempfile.mkstemp(suffix=".txt", dir=tmpdir)
+    os.close(fd)
+    shutil.copyfile(path, tmp)
+    return tmp
 
 
 class _YtdlpLog:
@@ -176,7 +198,7 @@ class Resolver:
         if pot_url:
             opts["extractor_args"] = {"youtubepot-bgutilhttp": {"base_url": [pot_url]}}
         if cookiefile:
-            opts["cookiefile"] = cookiefile
+            opts["cookiefile"] = _private_copy(cookiefile)
         return opts
 
     def diagnose(self, video_id: str = "aqz-KE-bpKQ") -> list[dict]:
@@ -228,7 +250,7 @@ class Resolver:
         if pot_url:
             opts["extractor_args"] = {"youtubepot-bgutilhttp": {"base_url": [pot_url]}}
         if cookiefile:
-            opts["cookiefile"] = cookiefile
+            opts["cookiefile"] = _private_copy(cookiefile)
 
         with YoutubeDL(opts) as ydl:
             info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)

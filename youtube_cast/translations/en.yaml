@@ -1,0 +1,10 @@
+configuration:
+  update_ytdlp_on_start:
+    name: Update yt-dlp on start
+    description: Get the newest yt-dlp each time the add-on starts (keeps up with YouTube changes).
+  admin_users:
+    name: Users who can change settings
+    description: >-
+      Home Assistant usernames (or display names) allowed to change accounts,
+      the TV and settings. Leave empty to let everyone who can open the panel
+      change them. Others can still browse, play and control playback.

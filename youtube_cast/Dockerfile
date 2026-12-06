@@ -1,25 +1,26 @@
-ARG BUILD_FROM
+ARG BUILD_FROM=brainicism/bgutil-ytdlp-pot-provider:2.0.2-node
 FROM ${BUILD_FROM}
 
-RUN apk add --no-cache ffmpeg nodejs npm git
+# The base image runs as "node"; the add-on needs root for /data.
+USER root
+ENTRYPOINT []
 
-# PO-token provider (proof-of-origin tokens YouTube now requires). The yt-dlp
-# plugin and the server must be the same version.
-ARG BGUTIL_VERSION=1.2.2
-RUN git clone --depth 1 --branch ${BGUTIL_VERSION} \
-        https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /opt/bgutil \
-    && cd /opt/bgutil/server \
-    && npm ci \
-    && npx tsc \
-    && npm prune --omit=dev
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        python3 python3-venv ffmpeg jq tini ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 
+# The yt-dlp plugin version must match the provider server (2.0.2).
 COPY requirements.txt /tmp/requirements.txt
-RUN pip install --no-cache-dir -r /tmp/requirements.txt \
-        "bgutil-ytdlp-pot-provider==${BGUTIL_VERSION}"
+RUN python3 -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt \
+        "bgutil-ytdlp-pot-provider==2.0.2"
+ENV PATH="/opt/venv/bin:${PATH}"
 
 COPY app /opt/app/app
 COPY run.sh /run.sh
 RUN chmod a+x /run.sh
 
 WORKDIR /opt/app
+ENTRYPOINT [ "/usr/bin/tini", "--" ]
 CMD [ "/run.sh" ]

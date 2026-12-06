@@ -1,8 +1,8 @@
 name: YouTube Cast
-version: "1.0.0"
+version: "1.0.1"
 slug: youtube_cast
 description: Ad-free YouTube on your Google Cast TV, with a built-in video browser
-url: https://github.com/YOUR_GITHUB_USER/youtube-cast
+url: https://github.com/RealSheepCounter/HA-YouTube
 arch:
   - aarch64
   - amd64

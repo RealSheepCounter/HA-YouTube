@@ -27,13 +27,13 @@ custom_components/youtube_cast/   optional HA integration (install via HACS)
 
 ## Install
 
-1. Push this folder to a GitHub repository, and replace `YOUR_GITHUB_USER`
+1. Push this folder to a GitHub repository (already done for HA-YouTube). If you fork it, replace the repo URL
    in `repository.yaml`, `youtube_cast/config.yaml` and
    `custom_components/youtube_cast/manifest.json`.
 2. In Home Assistant: **Settings → Add-ons → Add-on store → ⋮ → Repositories**,
    add your repo URL.
 3. Install **YouTube Cast**, turn on **Start on boot** and **Show in sidebar**,
-   and start it. The first build takes several minutes (it compiles the PO-token provider).
+   and start it. The first build takes a few minutes (it downloads the base image and installs Python and ffmpeg).
 4. Open **YouTube** in the sidebar. Settings opens on first run:
    - **TV**: pick your TV.
    - **Main account → Sign in**: follow the steps (see below).

@@ -1,16 +1,23 @@
-#!/usr/bin/with-contenv bashio
+#!/usr/bin/env bash
 set -e
+log() { echo "[$(date +%H:%M:%S)] $*"; }
 
-if bashio::config.true 'update_ytdlp_on_start'; then
-    bashio::log.info "Updating yt-dlp to the latest nightly..."
-    pip install -q --no-cache-dir -U --pre "yt-dlp[default]" \
-        || bashio::log.warning "yt-dlp update failed, using the bundled version"
+OPTIONS=/data/options.json
+UPDATE=true
+if [ -f "$OPTIONS" ]; then
+    UPDATE=$(jq -r 'if .update_ytdlp_on_start == false then "false" else "true" end' "$OPTIONS")
 fi
 
-bashio::log.info "Starting PO token provider..."
-node /opt/bgutil/server/build/main.js &
+if [ "$UPDATE" = "true" ]; then
+    log "Updating yt-dlp to the latest nightly..."
+    pip install -q --no-cache-dir -U --pre "yt-dlp[default]" \
+        || log "WARNING: yt-dlp update failed, using the bundled version"
+fi
+
+log "Starting PO token provider..."
+(cd /app && node build/main.js) &
 
 export DATA_DIR=/data
 export PORT=8765  # must match ingress_port in config.yaml
-bashio::log.info "Starting YouTube Cast..."
+log "Starting YouTube Cast..."
 exec python3 -m app.main

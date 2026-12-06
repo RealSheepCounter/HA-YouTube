@@ -360,9 +360,12 @@ class App:
         slot = request.match_info["slot"]
         if slot not in SLOTS or self.browser.slot != slot:
             raise ValueError("The sign-in window isn't open. Start again.")
-        await self.browser.stop()   # Chromium writes its cookies to disk on close
+        live = await self.browser.live_cookies()   # read while the window is still open
+        await self.browser.stop()
         loop = asyncio.get_running_loop()
         raw, stats = await loop.run_in_executor(None, self.browser.read_cookies_stats, slot)
+        if live:
+            raw, stats = live, {"database": "running browser", "total": len(live), "failed": 0}
 
         def signed_in(cookies, site):
             return any(c[0].lstrip(".").endswith(site) and c[1] in ("SAPISID", "__Secure-3PAPISID")
@@ -371,8 +374,11 @@ class App:
         if signed_in(raw, "google.com") and not signed_in(raw, "youtube.com"):
             # Signed in to Google, but YouTube never got its cookies yet.
             _LOGGER.info("Signed in to Google but not YouTube yet; opening youtube.com once")
-            await self.browser.visit_youtube(slot)
-            raw, stats = await loop.run_in_executor(None, self.browser.read_cookies_stats, slot)
+            live = await self.browser.visit_youtube(slot)
+            if live:
+                raw, stats = live, {"database": "running browser", "total": len(live), "failed": 0}
+            else:
+                raw, stats = await loop.run_in_executor(None, self.browser.read_cookies_stats, slot)
         _LOGGER.info("Sign-in (%s): %d cookies, %d undecryptable, google signed in: %s, "
                      "youtube signed in: %s, database: %s", slot, len(raw), stats["failed"],
                      signed_in(raw, "google.com"), signed_in(raw, "youtube.com"), stats["database"])

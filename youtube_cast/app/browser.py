@@ -28,6 +28,7 @@ _LOGGER = logging.getLogger(__name__)
 PROFILE_DIR = DATA_DIR / "browser"
 DISPLAY = ":99"
 VNC_PORT = 5901
+DEVTOOLS_PORT = 9223   # Chromium's DevTools, localhost only: used to read cookies live
 SCREEN = "1280x800x24"
 SIGNIN_URL = ("https://accounts.google.com/ServiceLogin?service=youtube"
               "&continue=https%3A%2F%2Fwww.youtube.com%2F")
@@ -49,7 +50,7 @@ def cookie_db(slot: str) -> Path | None:
 
 
 def has_profile(slot: str) -> bool:
-    return cookie_db(slot) is not None
+    return cookie_db(slot) is not None or (profile(slot) / "Default").is_dir()
 
 
 def _key(password: bytes) -> bytes:
@@ -166,6 +167,8 @@ class BrowserSession:
             "--window-position=0,0", "--window-size=1280,800", "--start-maximized",
             "--autoplay-policy=user-gesture-required",
             "--mute-audio",
+            f"--remote-debugging-port={DEVTOOLS_PORT}",
+            "--remote-allow-origins=http://127.0.0.1",
             url,
             env=env,
         )
@@ -194,6 +197,46 @@ class BrowserSession:
                     proc.kill()
         self._procs, self._chromium, self.slot, self.interactive = [], None, None, False
 
+    async def live_cookies(self) -> list[tuple[str, str, str, bool, int]] | None:
+        """Cookies straight from the running Chromium (DevTools protocol).
+
+        Chromium only writes cookies to disk now and then, and not always on
+        shutdown inside a container, so the database can be empty right
+        after sign-in. The running browser always has them."""
+        import aiohttp
+
+        if not self.running:
+            return None
+        try:
+            async with aiohttp.ClientSession() as s:
+                async with s.get(f"http://127.0.0.1:{DEVTOOLS_PORT}/json/version",
+                                 timeout=aiohttp.ClientTimeout(total=5)) as r:
+                    ws_url = (await r.json(content_type=None))["webSocketDebuggerUrl"]
+                async with s.ws_connect(ws_url, max_msg_size=0,
+                                        timeout=aiohttp.ClientWSTimeout(ws_close=5)) as ws:
+                    await ws.send_json({"id": 1, "method": "Storage.getCookies"})
+                    async for msg in ws:
+                        data = msg.json()
+                        if data.get("id") == 1:
+                            if "error" in data:
+                                raise RuntimeError(data["error"])
+                            items = data["result"]["cookies"]
+                            break
+                    else:
+                        return None
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("Couldn't read cookies from the running browser: %s", exc)
+            return None
+        out = []
+        for c in items:
+            dom = c.get("domain", "")
+            if dom.lstrip(".").endswith(("youtube.com", "google.com")):
+                exp = c.get("expires") or 0
+                out.append((dom, c["name"], c.get("value", ""), bool(c.get("secure")),
+                            int(exp) if exp and exp > 0 else 0))
+        _LOGGER.info("Read %d Google/YouTube cookies from the running browser", len(out))
+        return out
+
     @staticmethod
     def read_cookies(slot: str) -> list[tuple[str, str, str, bool, int]]:
         """Cookies from the Chromium profile, in accounts.py's tuple format."""
@@ -206,15 +249,18 @@ class BrowserSession:
     def read_cookies_stats(slot: str) -> tuple[list, dict]:
         return read_profile_cookies(slot)
 
-    async def visit_youtube(self, slot: str, seconds: int = 12) -> None:
+    async def visit_youtube(self, slot: str, seconds: int = 12) -> list | None:
         """Signed in to Google but not yet to YouTube (no YouTube cookies):
         open youtube.com once in the background so Google hands them over."""
         async with self._lock:
+            live = None
             try:
                 await self.start(slot, "https://www.youtube.com/", interactive=False)
                 await asyncio.sleep(seconds)
+                live = await self.live_cookies()
             finally:
                 await self.stop()
+            return live
 
     async def refresh(self, slot: str, seconds: int = 25) -> list | None:
         """Open youtube.com in the account's profile, unattended, so Google
@@ -222,11 +268,15 @@ class BrowserSession:
         async with self._lock:
             if self.running or not has_profile(slot):
                 return None
+            live = None
             try:
                 await self.start(slot, "https://www.youtube.com/", interactive=False)
                 await asyncio.sleep(seconds)
+                live = await self.live_cookies()
             finally:
                 await self.stop()
+            if live:
+                return live
             loop = asyncio.get_running_loop()
             return await loop.run_in_executor(None, self.read_cookies, slot)
 

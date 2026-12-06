@@ -54,6 +54,7 @@ class Player:
         self.autoplay = settings["autoplay"]
         self._advance_task: asyncio.Task | None = None
         self._resume_attempts = 0
+        self._fallback_tried = False
         self._tick_task: asyncio.Task | None = None
 
     def start(self) -> None:
@@ -114,8 +115,10 @@ class Player:
                 self.streams = {k: v for k, v in list(self.streams.items())[-2:]}
                 self.streams[self.token] = res
                 self.current = res
-                self.segments, self.skipped, self.up_next = [], set(), None
-                self._resume_attempts = 0
+                if new:
+                    self.segments, self.skipped, self.up_next = [], set(), None
+                    self._resume_attempts = 0
+                    self._fallback_tried = False
             self.offset = 0.0 if res["live"] else max(0.0, start)
             self.last_pos = self.offset
             url = (f"http://{self._stream_host()}:{PORT}/stream/{self.token}.{res['ext']}"
@@ -193,6 +196,26 @@ class Player:
         target = max(0.0, min(seconds, dur - 2 if dur else seconds))
         await self._load(self.index, start=target, new=False)
 
+    async def reload(self) -> None:
+        """Restart the current video at the same spot with new quality/codec/delay."""
+        if self.index < 0 or not self.current:
+            return
+        pos = 0.0 if self.current["live"] else self.position()
+        self.token = None  # forces a fresh lookup with the new settings
+        await self._load(self.index, start=pos, new=False)
+
+    def _try_codec_fallback(self) -> bool:
+        """If the TV can't play VP9/AV1, switch this TV to H.264 once and retry."""
+        cur = self.current
+        if (not cur or self._fallback_tried or cur["codec"] == "H.264"
+                or self.last_pos > self.offset + 5 or not self.settings["device_uuid"]):
+            return False
+        self._fallback_tried = True
+        self.settings.update_device(self.settings["device_uuid"], {"codec": "h264"})
+        self.say(f"Your TV couldn't play {cur['codec']}, switched it to H.264")
+        asyncio.get_running_loop().create_task(self.reload())
+        return True
+
     async def pause(self) -> None:
         await self.cast.pause()
 
@@ -231,14 +254,18 @@ class Player:
                 self.resolver.forget(self.current["id"])
                 self.token = None  # force a fresh stream URL
             asyncio.get_running_loop().create_task(
-                self._load(self.index, start=self.last_pos, new=self.token is None))
+                self._load(self.index, start=self.last_pos, new=False))
         elif reason == "FINISHED":
             self._schedule_advance()
+        elif reason == "ERROR" and self._try_codec_fallback():
+            pass
         elif reason == "ERROR":
             self.error = "The TV couldn't play this video."
             self.say(self.error)
 
     def on_load_failed(self, error_code) -> None:
+        if self._try_codec_fallback():
+            return
         self.error = f"The TV refused the stream (error {error_code})."
         self.say(self.error)
 
@@ -379,6 +406,9 @@ class Player:
             "duration": self.current["duration"] if self.current and cur else 0,
             "live": bool(self.current and self.current["live"]),
             "height": self.current.get("height") if self.current else None,
+            "stream": ({k: self.current.get(k) for k in ("height", "fps", "codec", "kbps")}
+                       if self.current and cur else None),
+            "quality": self.settings["quality"],
             "volume": self.cast.volume if self.cast else None,
             "queue": self.queue,
             "index": self.index,

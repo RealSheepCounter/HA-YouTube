@@ -68,8 +68,23 @@ class App:
         self.cast: CastManager | None = None
 
     def filter(self, page: dict) -> dict:
-        if self.settings["hide_shorts"]:
-            page["items"] = [i for i in page["items"] if not i["is_short"]]
+        hidden_channels = {c["id"] for c in self.settings["hidden_channels"]}
+        hidden_sections = set(self.settings["hidden_sections"])
+
+        def keep(item: dict) -> bool:
+            if self.settings["hide_shorts"] and item["is_short"]:
+                return False
+            return item.get("channel_id") not in hidden_channels
+
+        page["items"] = [i for i in page["items"] if keep(i)]
+        if "blocks" in page:
+            blocks = []
+            for b in page["blocks"]:
+                items = [i for i in b["items"] if keep(i)]
+                if items:
+                    blocks.append({**b, "items": items,
+                                   "hidden": b.get("title", "").lower() in hidden_sections})
+            page["blocks"] = blocks
         return page
 
     # ---- lifecycle ---------------------------------------------------------
@@ -179,6 +194,9 @@ class App:
             p.autoplay = bool(value)
             if not p.autoplay:
                 p._cancel_countdown()
+        elif action == "quality":
+            self.settings.update({"quality": str(value)})
+            await p.reload()
         elif action == "cancel_countdown":
             p.cancel_countdown()
         elif action == "jump":
@@ -210,7 +228,7 @@ class App:
 
     async def devices(self, request: web.Request) -> web.Response:
         return web.json_response({
-            "devices": self.cast.devices(),
+            "devices": [{**d, "prefs": self.settings.device(d["uuid"])} for d in self.cast.devices()],
             "selected": self.settings["device_uuid"],
             "connected": self.cast.connected,
         })
@@ -231,6 +249,19 @@ class App:
         await self.cast.connect(uuid)
         self.settings.update({"device_uuid": uuid, "device_name": dev["name"]})
         return await self.devices(request)
+
+    async def device_prefs(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        uuid = body.pop("uuid", None) or self.settings["device_uuid"]
+        if not uuid:
+            raise ValueError("No TV selected")
+        changes = {k: body[k] for k in ("codec", "audio_delay_ms") if k in body}
+        if "audio_delay_ms" in changes:
+            changes["audio_delay_ms"] = int(changes["audio_delay_ms"])
+        prefs = self.settings.update_device(uuid, changes)
+        if uuid == self.settings["device_uuid"] and self.player.player_state() in ("playing", "paused"):
+            await self.player.reload()
+        return web.json_response({"uuid": uuid, "prefs": prefs})
 
     async def save_account(self, request: web.Request) -> web.Response:
         slot = request.match_info["slot"]
@@ -277,7 +308,7 @@ class App:
         except ValueError:
             start = 0.0
         proc = await asyncio.create_subprocess_exec(
-            *ffmpeg_args(token, res, start),
+            *ffmpeg_args(token, res, start, self.settings.device()["audio_delay_ms"]),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         errors: list[bytes] = []
 
@@ -380,6 +411,7 @@ def build_app() -> web.Application:
     r.add_post("/api/settings", a.save_settings)
     r.add_get("/api/devices", a.devices)
     r.add_post("/api/devices/select", a.select_device)
+    r.add_post("/api/devices/prefs", a.device_prefs)
     r.add_post("/api/accounts/{slot}", a.save_account)
     r.add_delete("/api/accounts/{slot}", a.remove_account)
     r.add_get(r"/stream/{token}.{ext:mp4|webm}", a.stream)

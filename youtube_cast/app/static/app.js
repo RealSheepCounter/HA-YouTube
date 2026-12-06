@@ -50,17 +50,43 @@ function cardHTML(item, i) {
 }
 
 let items = [];
-function render(append, newItems) {
-  const grid = $("#grid");
-  if (!append) { items = []; grid.innerHTML = ""; }
-  const start = items.length;
-  items = items.concat(newItems);
-  grid.insertAdjacentHTML("beforeend", newItems.map((it, k) => cardHTML(it, start + k)).join(""));
+const gridHTML = (list, start) => list.map((it, k) => cardHTML(it, start + k)).join("");
+
+function shelfHTML(b, start) {
+  return `<section class="shelf${b.hidden ? " collapsed" : ""}" data-title="${esc(b.title)}">
+    <div class="shelf-head">
+      <svg class="chev" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5z"/></svg>
+      <h3>${esc(b.title)}</h3><span class="count">${b.items.length} videos${b.hidden ? " · hidden" : ""}</span>
+      <span class="spacer"></span>
+      <button class="link" data-hide-section="${esc(b.title)}">${b.hidden ? "Unhide" : "Hide category"}</button>
+    </div>
+    <div class="grid">${gridHTML(b.items, start)}</div></section>`;
+}
+
+// Feeds come as blocks: plain grids and titled YouTube shelves (categories).
+function render(append, newItems, blocks) {
+  const root = $("#grid");
+  if (!append) { items = []; root.innerHTML = ""; }
+  for (const b of blocks || [{ type: "grid", items: newItems }]) {
+    const start = items.length;
+    items = items.concat(b.items);
+    if (b.type === "shelf") {
+      root.insertAdjacentHTML("beforeend", shelfHTML(b, start));
+      continue;
+    }
+    let g = root.lastElementChild;
+    if (!g || !g.classList.contains("grid")) {
+      g = document.createElement("div");
+      g.className = "grid";
+      root.appendChild(g);
+    }
+    g.insertAdjacentHTML("beforeend", gridHTML(b.items, start));
+  }
 }
 
 function skeleton(n = 12) {
-  $("#grid").innerHTML = Array.from({ length: n },
-    () => `<div class="card skeleton"><div class="thumb"></div><div class="title"></div><div class="sub"></div></div>`).join("");
+  $("#grid").innerHTML = `<div class="grid">${Array.from({ length: n },
+    () => `<div class="card skeleton"><div class="thumb"></div><div class="title"></div><div class="sub"></div></div>`).join("")}</div>`;
 }
 
 function notice(html) {
@@ -88,7 +114,7 @@ async function load(append = false) {
     if (load.token !== token) return;
     view.continuation = page.continuation;
     if (!append) $("#grid").innerHTML = "";
-    render(append, page.items);
+    render(append, page.items, page.blocks);
     const t = $("#pageTitle");
     t.hidden = !(view.title || page.title);
     t.textContent = page.title || view.title;
@@ -140,9 +166,31 @@ $("#grid").addEventListener("click", (e) => {
     go("channel", ch.dataset.channel, { title: ch.textContent });
     return;
   }
+  const hide = e.target.closest("[data-hide-section]");
+  if (hide) { toggleSection(hide.dataset.hideSection); return; }
+  const head = e.target.closest(".shelf-head");
+  if (head) { head.parentElement.classList.toggle("collapsed"); return; }
   const card = e.target.closest(".card[data-i]");
   if (card) openSheet(+card.dataset.i);
 });
+
+async function toggleSection(title) {
+  cfg = cfg || await api("api/settings");
+  const key = title.toLowerCase();
+  const hidden = new Set(cfg.settings.hidden_sections);
+  const nowHidden = !hidden.has(key);
+  if (nowHidden) hidden.add(key); else hidden.delete(key);
+  try {
+    cfg = await api("api/settings", { method: "POST", body: { hidden_sections: [...hidden] } });
+  } catch (err) { toast(err.message); return; }
+  $$(".shelf").filter((el) => el.dataset.title.toLowerCase() === key).forEach((el) => {
+    el.classList.toggle("collapsed", nowHidden);
+    el.querySelector("[data-hide-section]").textContent = nowHidden ? "Unhide" : "Hide category";
+    const c = el.querySelector(".count");
+    c.textContent = c.textContent.replace(" · hidden", "") + (nowHidden ? " · hidden" : "");
+  });
+  toast(nowHidden ? `Hid “${title}”. It stays collapsed from now on.` : `“${title}” is back`);
+}
 
 // ---------------------------------------------------------------- action sheet
 let sheetItem = null;
@@ -152,6 +200,7 @@ function openSheet(i) {
   $("#sheetTitle").textContent = sheetItem.title;
   $("#sheetChannel").textContent = sheetItem.channel;
   $("#sheetChannel").hidden = !sheetItem.channel_id;
+  $("#sheetHideChannel").hidden = !sheetItem.channel_id;
   $("#sheet").hidden = false;
 }
 $$("[data-play]").forEach((b) => b.addEventListener("click", async () => {
@@ -167,6 +216,18 @@ $$("[data-play]").forEach((b) => b.addEventListener("click", async () => {
 $("#sheetChannel").addEventListener("click", () => {
   $("#sheet").hidden = true;
   go("channel", sheetItem.channel_id, { title: sheetItem.channel });
+});
+$("#sheetHideChannel").addEventListener("click", async () => {
+  const it = sheetItem;
+  $("#sheet").hidden = true;
+  cfg = cfg || await api("api/settings");
+  const list = cfg.settings.hidden_channels.filter((c) => c.id !== it.channel_id);
+  list.push({ id: it.channel_id, name: it.channel });
+  try {
+    cfg = await api("api/settings", { method: "POST", body: { hidden_channels: list } });
+    toast(`You won't see ${it.channel} in your feeds. Undo in Settings → Hidden.`);
+    load();
+  } catch (err) { toast(err.message); }
 });
 $("#sheetRelated").addEventListener("click", () => {
   $("#sheet").hidden = true;
@@ -208,6 +269,31 @@ $("#vol").addEventListener("input", (e) => {
   clearTimeout(volTimer);
   volTimer = setTimeout(() => control("volume", e.target.value / 100), 150);
 });
+const QUALITIES = [["2160", "4K"], ["1440", "1440p"], ["1080", "1080p"], ["720", "720p"], ["480", "480p"]];
+function renderQualityMenu() {
+  const p = player, st = p?.stream;
+  const now = st?.height
+    ? `Now: ${st.height}p${st.fps ? " " + Math.round(st.fps) + "fps" : ""} ${st.codec}${st.kbps ? ` · ${(st.kbps / 1000).toFixed(1)} Mbps` : ""}` : "";
+  $("#qualityMenu").innerHTML = `<div class="mh">Max quality</div>` +
+    QUALITIES.map(([v, l]) => `<button class="mi${p?.quality === v ? " on" : ""}" data-quality="${v}">${l}${p?.quality === v ? "<span>✓</span>" : ""}</button>`).join("") +
+    (now ? `<div class="mh">${esc(now)}</div>` : "");
+}
+$("#qualityBtn").addEventListener("click", (e) => {
+  e.stopPropagation();
+  const m = $("#qualityMenu");
+  m.hidden = !m.hidden;
+  if (!m.hidden) renderQualityMenu();
+});
+$("#qualityMenu").addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-quality]");
+  if (!b) return;
+  $("#qualityMenu").hidden = true;
+  toast(`Switching to ${b.textContent.replace("✓", "")}…`);
+  await control("quality", b.dataset.quality);
+});
+document.addEventListener("click", (e) => {
+  if (!e.target.closest(".qwrap")) $("#qualityMenu").hidden = true;
+});
 $("#autoplayBtn").addEventListener("click", () => control("autoplay", !player?.autoplay));
 $("#queueBtn").addEventListener("click", () => { $("#queue").hidden = !$("#queue").hidden; renderQueue(); });
 
@@ -228,8 +314,11 @@ function renderPlayer() {
   $("#npTitle").textContent = cur.title || "Loading…";
   const state = { loading: "Starting on the TV…", buffering: "Buffering…", paused: "Paused",
     idle: "Stopped", countdown: "Up next…" }[p.status];
-  const quality = p.height ? ` · ${p.height}p` : "";
-  $("#npSub").textContent = (state ? `${state} · ` : "") + (cur.channel || "") + quality;
+  $("#npSub").textContent = (state ? `${state} · ` : "") + (cur.channel || "");
+  const st = p.stream;
+  $("#qualityBtn").textContent = st?.height ? `${st.height}p${st.fps > 30 ? Math.round(st.fps) : ""} ${st.codec}` : `${p.quality}p`;
+  $("#qualityBtn").title = st?.kbps ? `${(st.kbps / 1000).toFixed(1)} Mbps` : "Video quality";
+  if (!$("#qualityMenu").hidden) renderQualityMenu();
   $("#playIcon").setAttribute("d", p.status === "playing" || p.status === "buffering"
     ? "M6 5h4v14H6zm8 0h4v14h-4z" : "M8 5v14l11-7z");
 
@@ -321,7 +410,28 @@ async function loadSettings() {
   $("#sbCats").innerHTML = cfg.sponsor_categories.map((c) =>
     `<label><input type="checkbox" value="${c}" ${s.sponsorblock.includes(c) ? "checked" : ""}>${c.replace("_", " ")}</label>`).join("");
   renderAccounts(cfg.accounts);
+  renderHidden();
 }
+
+function renderHidden() {
+  const st = cfg.settings;
+  const tags = [
+    ...st.hidden_sections.map((t) => `<span class="tag">Category: ${esc(t)}<button class="icon" data-unhide-section="${esc(t)}" title="Unhide">✕</button></span>`),
+    ...st.hidden_channels.map((c) => `<span class="tag">Channel: ${esc(c.name || c.id)}<button class="icon" data-unhide-channel="${esc(c.id)}" title="Unhide">✕</button></span>`),
+  ];
+  $("#hiddenList").innerHTML = tags.join("") || `<p class="hint">Nothing hidden.</p>`;
+}
+$("#hiddenList").addEventListener("click", async (e) => {
+  const sec = e.target.closest("[data-unhide-section]");
+  const ch = e.target.closest("[data-unhide-channel]");
+  const st = cfg.settings;
+  const body = sec ? { hidden_sections: st.hidden_sections.filter((t) => t !== sec.dataset.unhideSection) }
+    : ch ? { hidden_channels: st.hidden_channels.filter((c) => c.id !== ch.dataset.unhideChannel) } : null;
+  if (!body) return;
+  cfg = await api("api/settings", { method: "POST", body });
+  renderHidden();
+  load();
+});
 
 async function saveSetting(change) {
   try {
@@ -350,9 +460,41 @@ async function loadDevices() {
         <span class="n">${esc(dev.name)}<small>${esc([dev.manufacturer, dev.model].filter(Boolean).join(" "))}${dev.type === "group" ? " · speaker group" : ""}</small></span>
         ${dev.uuid === d.selected ? `<span>${d.connected ? "✓ Connected" : "Selected"}</span>` : ""}
       </button>`).join("") || `<p class="hint">No Cast devices found. Make sure the TV is on and on the same network.</p>`;
+    renderDevicePrefs(d.devices.find((x) => x.uuid === d.selected));
   } catch (e) { list.innerHTML = `<p class="hint">${esc(e.message)}</p>`; }
 }
 $("#refreshDevices").addEventListener("click", loadDevices);
+
+let prefsUuid = null;
+function renderDevicePrefs(dev) {
+  $("#devicePrefs").hidden = !dev;
+  if (!dev) return;
+  prefsUuid = dev.uuid;
+  $("#devicePrefsTitle").textContent = `${dev.name}: playback`;
+  $("#d-codec").value = dev.prefs.codec;
+  setDelay(dev.prefs.audio_delay_ms, false);
+}
+async function savePrefs(change) {
+  try {
+    await api("api/devices/prefs", { method: "POST", body: { uuid: prefsUuid, ...change } });
+    toast("Saved for this TV");
+  } catch (e) { toast(e.message); }
+}
+let delayTimer;
+function setDelay(ms, save = true) {
+  ms = Math.max(-1000, Math.min(1000, Math.round(ms / 10) * 10));
+  $("#d-delay").value = ms;
+  $("#d-delay-out").textContent = ms === 0 ? "In sync" : `${ms > 0 ? "+" : ""}${ms} ms`;
+  if (save) {
+    clearTimeout(delayTimer);
+    delayTimer = setTimeout(() => savePrefs({ audio_delay_ms: ms }), 600);
+  }
+}
+$("#d-codec").addEventListener("change", (e) => savePrefs({ codec: e.target.value }));
+$("#d-delay").addEventListener("input", (e) => setDelay(+e.target.value));
+$("#d-delay-reset").addEventListener("click", () => setDelay(0));
+$$("[data-delay]").forEach((b) => b.addEventListener("click", () =>
+  setDelay(+$("#d-delay").value + +b.dataset.delay)));
 $("#deviceList").addEventListener("click", async (e) => {
   const b = e.target.closest("[data-uuid]");
   if (!b) return;

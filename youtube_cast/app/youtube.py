@@ -197,6 +197,46 @@ def extract_items(data) -> list[dict]:
     return items
 
 
+def _grid_entries(data) -> list | None:
+    """Top-level entries of a rich grid (first page) or its continuation."""
+    for d in walk(data):
+        grid = d.get("richGridRenderer")
+        if isinstance(grid, dict) and isinstance(grid.get("contents"), list):
+            return grid["contents"]
+    for d in walk(data):
+        action = d.get("appendContinuationItemsAction")
+        if isinstance(action, dict) and isinstance(action.get("continuationItems"), list):
+            return action["continuationItems"]
+    return None
+
+
+def extract_blocks(data) -> list[dict]:
+    """Home-style feeds: keep YouTube's shelves (sports, news, Shorts...) as
+    separate titled sections instead of mixing them into the main grid."""
+    entries = _grid_entries(data)
+    if entries is None:
+        return [{"type": "grid", "items": extract_items(data)}]
+    blocks: list[dict] = []
+    for entry in entries:
+        if "richSectionRenderer" in entry:
+            content = entry["richSectionRenderer"].get("content") or {}
+            shelf = next(iter(content.values()), {}) if content else {}
+            title = text(shelf.get("title")) if isinstance(shelf, dict) else ""
+            items = extract_items(content)
+            if items:
+                blocks.append({"type": "shelf", "title": title or "More from YouTube",
+                               "items": items})
+        elif "richItemRenderer" in entry:
+            items = extract_items(entry)
+            if not items:
+                continue
+            if blocks and blocks[-1]["type"] == "grid":
+                blocks[-1]["items"].extend(items)
+            else:
+                blocks.append({"type": "grid", "items": items})
+    return blocks
+
+
 def find_continuation(data) -> str | None:
     token = None
     for d in walk(data):
@@ -327,7 +367,9 @@ class YouTube:
             raise NeedsAccount("Sign in your main (browse) account in Settings to see this.")
         body = {"continuation": continuation} if continuation else {"browseId": FEEDS[name]}
         data = await self.call("browse", body, "browse")
-        page = {"items": extract_items(data), "continuation": find_continuation(data)}
+        blocks = extract_blocks(data)
+        page = {"blocks": blocks, "items": [i for b in blocks for i in b["items"]],
+                "continuation": find_continuation(data)}
         if not page["items"] and not continuation:
             self._save_debug(f"feed-{name}", data)
             if logged_in(data) is False:

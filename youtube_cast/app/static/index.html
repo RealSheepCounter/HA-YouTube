@@ -29,7 +29,7 @@
 <main id="main">
   <h2 id="pageTitle" class="page-title" hidden></h2>
   <div id="notice" class="notice" hidden></div>
-  <div id="grid" class="grid"></div>
+  <div id="grid" class="blocks"></div>
   <div id="sentinel" class="sentinel"></div>
 </main>
 
@@ -50,6 +50,10 @@
     </div>
     <div class="extras">
       <span id="time" class="time">0:00 / 0:00</span>
+      <div class="qwrap">
+        <button class="toggle" id="qualityBtn" title="Video quality">1080p</button>
+        <div id="qualityMenu" class="menu" hidden></div>
+      </div>
       <label class="vol" title="TV volume"><svg viewBox="0 0 24 24"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 8v8a4.5 4.5 0 0 0 2.5-4z"/></svg><input id="vol" type="range" min="0" max="100" value="30"></label>
       <button class="toggle" id="autoplayBtn" title="Autoplay">Autoplay</button>
       <button class="icon" id="queueBtn" title="Queue"><svg viewBox="0 0 24 24"><path d="M3 6h12v2H3zm0 4h12v2H3zm0 4h8v2H3zm14-4v6.2a3 3 0 1 0 2 2.8V12h3v-2z"/></svg></button>
@@ -83,6 +87,7 @@
         <button data-play="next">Play next</button>
         <button data-play="queue">Add to queue</button>
         <button id="sheetRelated">More like this</button>
+        <button id="sheetHideChannel" class="link">Hide this channel</button>
       </div>
     </div>
     <button class="icon close" data-close="sheet">✕</button>
@@ -99,6 +104,26 @@
       <p class="hint">TVs and speakers with Google Cast found on your network. Your choice is saved and you can change it any time.</p>
       <div id="deviceList" class="devices"></div>
       <button class="link" id="refreshDevices">Refresh</button>
+      <div id="devicePrefs" class="device-prefs" hidden>
+        <h4 id="devicePrefsTitle">This TV</h4>
+        <label class="row">Video codec
+          <select id="d-codec">
+            <option value="vp9">VP9 (best quality, recommended)</option>
+            <option value="av1">AV1 (newest TVs only)</option>
+            <option value="h264">H.264 (most compatible, lower quality)</option>
+          </select></label>
+        <div class="row delay-row">
+          <span>Audio sync</span>
+          <div class="delay">
+            <button class="icon sq" data-delay="-10" title="Audio 10 ms earlier">−</button>
+            <input type="range" id="d-delay" min="-1000" max="1000" step="10" value="0">
+            <button class="icon sq" data-delay="10" title="Audio 10 ms later">+</button>
+            <output id="d-delay-out">0 ms</output>
+            <button class="link" id="d-delay-reset">Reset</button>
+          </div>
+        </div>
+        <p class="hint">If lips move before you hear the voice, move audio <b>earlier</b> (−). If you hear it before lips move, move audio <b>later</b> (+). Changes apply right away to what's playing.</p>
+      </div>
     </section>
 
     <section>
@@ -111,10 +136,11 @@
       <h3>Playback</h3>
       <label class="row">Quality
         <select id="s-quality">
+          <option value="480">480p</option>
           <option value="720">720p</option>
           <option value="1080">1080p (recommended)</option>
-          <option value="1440">1440p (VP9, experimental)</option>
-          <option value="2160">4K (VP9, experimental)</option>
+          <option value="1440">1440p</option>
+          <option value="2160">4K</option>
         </select></label>
       <label class="row">Autoplay next video <input type="checkbox" id="s-autoplay"></label>
       <label class="row">Countdown before autoplay
@@ -133,6 +159,12 @@
       <h3>SponsorBlock</h3>
       <p class="hint">Skips in-video segments reported by the SponsorBlock community.</p>
       <div id="sbCats" class="cats"></div>
+    </section>
+
+    <section>
+      <h3>Hidden</h3>
+      <p class="hint">Categories and channels you've hidden from your feeds.</p>
+      <div id="hiddenList" class="hidden-list"></div>
     </section>
 
     <section>

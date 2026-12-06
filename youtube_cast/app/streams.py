@@ -24,15 +24,34 @@ _LOGGER = logging.getLogger(__name__)
 
 CHUNK = 10 * 1024 * 1024
 CACHE_SECONDS = 3600
-VP9 = "[vcodec~='^(vp9|vp09)']"
-FORMATS = {
-    "720": "bestvideo[vcodec^=avc1][height<=720]+bestaudio[ext=m4a]/best[height<=720]/best",
-    "1080": "bestvideo[vcodec^=avc1][height<=1080]+bestaudio[ext=m4a]/best[height<=1080]/best",
-    "1440": (f"bestvideo{VP9}[height<=1440]+bestaudio[acodec=opus]"
-             "/bestvideo[vcodec^=avc1][height<=1080]+bestaudio[ext=m4a]/best"),
-    "2160": (f"bestvideo{VP9}[height<=2160]+bestaudio[acodec=opus]"
-             "/bestvideo[vcodec^=avc1][height<=1080]+bestaudio[ext=m4a]/best"),
+VIDEO = {
+    "vp9": "bestvideo[vcodec~='^(vp9|vp09)'][height<={h}]",
+    "av1": "bestvideo[vcodec^=av01][height<={h}]",
+    "h264": "bestvideo[vcodec^=avc1][height<={h}]",
 }
+AUDIO = {"vp9": "bestaudio[acodec=opus]", "av1": "bestaudio[acodec=opus]", "h264": "bestaudio[ext=m4a]"}
+FALLBACK_ORDER = {"vp9": ["vp9", "h264"], "av1": ["av1", "vp9", "h264"], "h264": ["h264", "vp9"]}
+
+
+def format_string(quality: str, codec: str) -> str:
+    """Preferred codec at the chosen height, then the fallbacks, then anything."""
+    h = int(quality)
+    parts = [f"{VIDEO[c].format(h=h)}+{AUDIO[c]}" for c in FALLBACK_ORDER[codec]]
+    parts += [f"bestvideo[height<={h}]+bestaudio", f"best[height<={h}]", "best"]
+    return "/".join(parts)
+
+
+def short_codec(vcodec: str) -> str:
+    v = (vcodec or "").lower()
+    if v.startswith(("vp9", "vp09")):
+        return "VP9"
+    if v.startswith("av01"):
+        return "AV1"
+    if v.startswith("avc1"):
+        return "H.264"
+    return v.split(".")[0].upper() or "?"
+
+
 AUTH_HINTS = ("sign in", "age", "bot", "login", "members", "private")
 
 
@@ -45,18 +64,21 @@ class Resolver:
     def __init__(self, settings: Settings, accounts: Accounts) -> None:
         self.settings = settings
         self.accounts = accounts
-        self._cache: dict[tuple[str, str], tuple[float, dict]] = {}
+        self._cache: dict[tuple, tuple[float, dict]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
 
-    async def resolve(self, video_id: str) -> dict:
-        key = (video_id, self.settings["quality"])
+    async def resolve(self, video_id: str, quality: str | None = None,
+                      codec: str | None = None) -> dict:
+        quality = quality or self.settings["quality"]
+        codec = codec or self.settings.device()["codec"]
+        key = (video_id, quality, codec)
         lock = self._locks.setdefault(video_id, asyncio.Lock())
         async with lock:
             hit = self._cache.get(key)
             if hit and time.time() - hit[0] < CACHE_SECONDS:
                 return hit[1]
             loop = asyncio.get_running_loop()
-            res = await loop.run_in_executor(None, self._extract, video_id)
+            res = await loop.run_in_executor(None, self._extract, video_id, quality, codec)
             self._cache[key] = (time.time(), res)
             return res
 
@@ -64,7 +86,7 @@ class Resolver:
         for key in [k for k in self._cache if k[0] == video_id]:
             del self._cache[key]
 
-    def _extract(self, video_id: str) -> dict:
+    def _extract(self, video_id: str, quality: str, codec: str) -> dict:
         from yt_dlp.utils import DownloadError
 
         mode = self.settings["playback_account_mode"]
@@ -79,7 +101,7 @@ class Resolver:
         error: Exception | None = None
         for cookiefile in attempts:
             try:
-                return self._run(video_id, cookiefile)
+                return self._run(video_id, cookiefile, quality, codec)
             except DownloadError as exc:
                 error = exc
                 if cookiefile is None and not _needs_auth(str(exc)):
@@ -87,7 +109,7 @@ class Resolver:
         message = re.sub(r"^ERROR:\s*(\[[^\]]+\]\s*)*", "", str(error or "Unknown error"))
         raise RuntimeError(message.split("\n")[0])
 
-    def _run(self, video_id: str, cookiefile: str | None) -> dict:
+    def _run(self, video_id: str, cookiefile: str | None, quality: str, codec: str) -> dict:
         from yt_dlp import YoutubeDL
 
         opts = {
@@ -95,7 +117,7 @@ class Resolver:
             "no_warnings": True,
             "skip_download": True,
             "noplaylist": True,
-            "format": FORMATS[self.settings["quality"]],
+            "format": format_string(quality, codec),
             "cachedir": str(DATA_DIR / "yt-dlp-cache"),
             "js_runtimes": {"node": {}},
         }
@@ -118,7 +140,8 @@ class Resolver:
         hls = any("m3u8" in i["protocol"] for i in inputs)
         vcodec = (formats[0].get("vcodec") or "").lower()
         acodec = (formats[-1].get("acodec") or "").lower()
-        webm = not hls and vcodec.startswith(("vp9", "vp09")) and acodec.startswith("opus")
+        webm = not hls and vcodec.startswith(("vp9", "vp09", "av01")) and acodec.startswith("opus")
+        kbps = sum(float(f.get("tbr") or 0) for f in formats)
         return {
             "id": video_id,
             "title": info.get("title") or video_id,
@@ -131,13 +154,24 @@ class Resolver:
             "hls": hls,
             "ext": "webm" if webm else "mp4",
             "height": formats[0].get("height"),
+            "fps": formats[0].get("fps"),
+            "codec": short_codec(vcodec),
+            "kbps": round(kbps) if kbps else None,
+            "quality": quality,
+            "requested_codec": codec,
             "used_account": bool(cookiefile),
         }
 
 
-def ffmpeg_args(token: str, res: dict, start: float) -> list[str]:
+def ffmpeg_args(token: str, res: dict, start: float, audio_delay_ms: int = 0) -> list[str]:
+    """audio_delay_ms > 0 plays audio later, < 0 plays it earlier (separate streams only)."""
     args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
+    two = len(res["inputs"]) > 1
     for idx, inp in enumerate(res["inputs"]):
+        if two and audio_delay_ms:
+            # Offset the audio input to delay it, or the video input to advance audio.
+            if (idx == 1 and audio_delay_ms > 0) or (idx == 0 and audio_delay_ms < 0):
+                args += ["-itsoffset", f"{abs(audio_delay_ms) / 1000:.3f}"]
         if res["hls"]:
             hdrs = "".join(f"{k}: {v}\r\n" for k, v in inp["headers"].items())
             if hdrs:

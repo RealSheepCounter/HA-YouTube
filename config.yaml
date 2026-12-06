@@ -1,0 +1,22 @@
+name: YouTube Cast
+version: "1.0.1"
+slug: youtube_cast
+description: Ad-free YouTube on your Google Cast TV, with a built-in video browser
+url: https://github.com/YOUR_GITHUB_USER/youtube-cast
+arch:
+  - aarch64
+  - amd64
+init: false
+startup: application
+boot: auto
+# Host networking is needed for Google Cast discovery (mDNS) and so the TV can
+# reach the stream server on your LAN.
+host_network: true
+ingress: true
+ingress_port: 8765
+panel_icon: mdi:youtube-tv
+panel_title: YouTube
+options:
+  update_ytdlp_on_start: true
+schema:
+  update_ytdlp_on_start: bool

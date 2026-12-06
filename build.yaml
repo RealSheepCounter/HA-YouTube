@@ -1,0 +1,5 @@
+# Built on the official PO-token provider image (Debian + Node), which already
+# contains the compiled provider for both amd64 and arm64.
+build_from:
+  aarch64: brainicism/bgutil-ytdlp-pot-provider:2.0.2-node
+  amd64: brainicism/bgutil-ytdlp-pot-provider:2.0.2-node

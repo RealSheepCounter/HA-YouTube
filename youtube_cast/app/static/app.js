@@ -92,7 +92,13 @@ async function load(append = false) {
     const t = $("#pageTitle");
     t.hidden = !(view.title || page.title);
     t.textContent = page.title || view.title;
-    if (!append && !page.items.length) notice("Nothing here.");
+    if (!append && !page.items.length) {
+      const fix = page.signed_out ? `<br><button class="primary" onclick="openSettings()">Open settings</button>` : "";
+      const tip = view.kind === "feed" && view.name === "home" && !page.signed_out
+        ? `<br><br>YouTube only builds a Home feed when watch history is on for your main account
+           (myactivity.google.com → YouTube History). Subscriptions, Watch later and Search work either way.` : "";
+      notice(page.message ? `<b>YouTube says:</b> ${esc(page.message)}${tip}${fix}` : "Nothing here.");
+    }
     if (page.link && page.items[0]) openSheet(0);
   } catch (e) {
     if (load.token !== token) return;

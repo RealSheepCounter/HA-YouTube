@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import re
 import time
 
 import aiohttp
 
 from .accounts import Accounts
+from .settings import DATA_DIR
 
 YT = "https://www.youtube.com"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -204,6 +206,28 @@ def find_continuation(data) -> str | None:
     return token
 
 
+def logged_in(data: dict) -> bool | None:
+    """YouTube reports whether it saw the request as signed in."""
+    for d in walk(data.get("responseContext") or {}):
+        if d.get("key") == "logged_in":
+            return d.get("value") == "1"
+    return None
+
+
+def feed_message(data: dict) -> str | None:
+    """The explanation YouTube shows when a feed is empty (e.g. history off)."""
+    for d in walk(data.get("contents") or data):
+        for key in ("feedNudgeRenderer", "backgroundPromoRenderer", "messageRenderer"):
+            r = d.get(key)
+            if isinstance(r, dict):
+                title = text(r.get("title"))
+                body = text(r.get("subtitle") or r.get("bodyText") or r.get("text"))
+                msg = " ".join(x for x in (title + ("." if title and not title.endswith((".", "!", "?")) else ""), body) if x)
+                if msg:
+                    return msg
+    return None
+
+
 class YouTube:
     def __init__(self, session: aiohttp.ClientSession, accounts: Accounts) -> None:
         self.session = session
@@ -303,7 +327,27 @@ class YouTube:
             raise NeedsAccount("Sign in your main (browse) account in Settings to see this.")
         body = {"continuation": continuation} if continuation else {"browseId": FEEDS[name]}
         data = await self.call("browse", body, "browse")
-        return {"items": extract_items(data), "continuation": find_continuation(data)}
+        page = {"items": extract_items(data), "continuation": find_continuation(data)}
+        if not page["items"] and not continuation:
+            self._save_debug(f"feed-{name}", data)
+            if logged_in(data) is False:
+                page["signed_out"] = True
+                page["message"] = (
+                    "YouTube treated this request as signed out, so your main account's "
+                    "sign-in has probably expired. Sign in again in Settings (use a fresh "
+                    "private window and close it without signing out).")
+            else:
+                page["message"] = feed_message(data)
+        return page
+
+    @staticmethod
+    def _save_debug(name: str, data: dict) -> None:
+        try:
+            folder = DATA_DIR / "debug"
+            folder.mkdir(exist_ok=True)
+            (folder / f"{name}.json").write_text(json.dumps(data))
+        except OSError:
+            pass
 
     async def search(self, query: str, continuation: str | None = None) -> dict:
         slot = "browse" if self.accounts.has("browse") else None

@@ -12,10 +12,14 @@ background to refresh the cookies, the way an open browser tab would.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import shutil
 import signal
+import sqlite3
+import tempfile
+from pathlib import Path
 
 from .settings import DATA_DIR
 
@@ -38,8 +42,84 @@ def profile(slot: str):
     return PROFILE_DIR / slot
 
 
+def cookie_db(slot: str) -> Path | None:
+    """Chromium keeps cookies in Default/Network/Cookies (older: Default/Cookies)."""
+    found = [p for p in (profile(slot) / "Default").glob("**/Cookies") if p.is_file()]
+    return max(found, key=lambda p: p.stat().st_mtime) if found else None
+
+
 def has_profile(slot: str) -> bool:
-    return (profile(slot) / "Default" / "Cookies").exists()
+    return cookie_db(slot) is not None
+
+
+def _key(password: bytes) -> bytes:
+    # Chromium on Linux: PBKDF2-SHA1, salt "saltysalt", 1 iteration, 16 bytes
+    return hashlib.pbkdf2_hmac("sha1", password, b"saltysalt", 1, 16)
+
+
+# --password-store=basic uses the fixed "peanuts" password (v10); newer
+# Chromium versions write v11 with an empty password instead. Try both.
+KEYS = (_key(b"peanuts"), _key(b""))
+
+
+def decrypt_value(enc: bytes, hash_prefix: bool) -> str | None:
+    from yt_dlp.aes import aes_cbc_decrypt_bytes
+
+    if enc[:3] not in (b"v10", b"v11"):
+        return None
+    for key in KEYS:
+        try:
+            plain = aes_cbc_decrypt_bytes(enc[3:], key, b" " * 16)
+        except Exception:  # noqa: BLE001
+            continue
+        pad = plain[-1] if plain else 0
+        if not 1 <= pad <= 16 or plain[-pad:] != bytes([pad]) * pad:
+            continue
+        plain = plain[:-pad]
+        if hash_prefix:
+            plain = plain[32:]   # SHA-256 of the domain (cookie DB version >= 24)
+        try:
+            return plain.decode()
+        except UnicodeDecodeError:
+            continue
+    return None
+
+
+def read_profile_cookies(slot: str) -> tuple[list, dict]:
+    """(cookies, stats) straight from the profile's SQLite database."""
+    db = cookie_db(slot)
+    stats = {"database": str(db) if db else None, "total": 0, "failed": 0}
+    if not db:
+        return [], stats
+    out = []
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(tmp) / "Cookies"
+        shutil.copy(db, copy)   # Chromium may still hold a lock on the original
+        con = sqlite3.connect(copy)
+        try:
+            try:
+                meta = int(con.execute("SELECT value FROM meta WHERE key='version'").fetchone()[0])
+            except Exception:  # noqa: BLE001
+                meta = 0
+            cols = {r[1] for r in con.execute("PRAGMA table_info(cookies)")}
+            secure = "is_secure" if "is_secure" in cols else "secure"
+            rows = con.execute(
+                f"SELECT host_key, name, value, encrypted_value, expires_utc, {secure} FROM cookies").fetchall()
+        finally:
+            con.close()
+    for host, name, value, enc, expires, sec in rows:
+        if not str(host).lstrip(".").endswith(("youtube.com", "google.com")):
+            continue
+        stats["total"] += 1
+        if not value and enc:
+            value = decrypt_value(bytes(enc), meta >= 24)
+            if value is None:
+                stats["failed"] += 1
+                continue
+        # Chromium time: microseconds since 1601-01-01
+        exp = int(expires / 1_000_000 - 11644473600) if expires else 0
+        out.append((host, name, value, bool(sec), max(exp, 0)))
+    return out, stats
 
 
 class BrowserSession:
@@ -117,15 +197,24 @@ class BrowserSession:
     @staticmethod
     def read_cookies(slot: str) -> list[tuple[str, str, str, bool, int]]:
         """Cookies from the Chromium profile, in accounts.py's tuple format."""
-        from yt_dlp.cookies import extract_cookies_from_browser
+        cookies, stats = read_profile_cookies(slot)
+        _LOGGER.info("Read %d Google/YouTube cookies from %s (%d couldn't be decrypted)",
+                     len(cookies), stats["database"], stats["failed"])
+        return cookies
 
-        jar = extract_cookies_from_browser(
-            "chromium", str(profile(slot) / "Default"), keyring="BASICTEXT")
-        out = []
-        for c in jar:
-            if c.domain.lstrip(".").endswith(("youtube.com", "google.com")):
-                out.append((c.domain, c.name, c.value, bool(c.secure), int(c.expires or 0)))
-        return out
+    @staticmethod
+    def read_cookies_stats(slot: str) -> tuple[list, dict]:
+        return read_profile_cookies(slot)
+
+    async def visit_youtube(self, slot: str, seconds: int = 12) -> None:
+        """Signed in to Google but not yet to YouTube (no YouTube cookies):
+        open youtube.com once in the background so Google hands them over."""
+        async with self._lock:
+            try:
+                await self.start(slot, "https://www.youtube.com/", interactive=False)
+                await asyncio.sleep(seconds)
+            finally:
+                await self.stop()
 
     async def refresh(self, slot: str, seconds: int = 25) -> list | None:
         """Open youtube.com in the account's profile, unattended, so Google

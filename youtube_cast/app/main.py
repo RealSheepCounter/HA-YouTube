@@ -362,10 +362,31 @@ class App:
             raise ValueError("The sign-in window isn't open. Start again.")
         await self.browser.stop()   # Chromium writes its cookies to disk on close
         loop = asyncio.get_running_loop()
-        raw = await loop.run_in_executor(None, self.browser.read_cookies, slot)
+        raw, stats = await loop.run_in_executor(None, self.browser.read_cookies_stats, slot)
+
+        def signed_in(cookies, site):
+            return any(c[0].lstrip(".").endswith(site) and c[1] in ("SAPISID", "__Secure-3PAPISID")
+                       for c in cookies)
+
+        if signed_in(raw, "google.com") and not signed_in(raw, "youtube.com"):
+            # Signed in to Google, but YouTube never got its cookies yet.
+            _LOGGER.info("Signed in to Google but not YouTube yet; opening youtube.com once")
+            await self.browser.visit_youtube(slot)
+            raw, stats = await loop.run_in_executor(None, self.browser.read_cookies_stats, slot)
+        _LOGGER.info("Sign-in (%s): %d cookies, %d undecryptable, google signed in: %s, "
+                     "youtube signed in: %s, database: %s", slot, len(raw), stats["failed"],
+                     signed_in(raw, "google.com"), signed_in(raw, "youtube.com"), stats["database"])
         try:
             cookies = parse_cookies(browser_cookie_text(raw))
         except CookieError:
+            if stats["failed"] and stats["failed"] >= stats["total"] // 2:
+                raise ValueError(
+                    f"The browser's cookies couldn't be decrypted ({stats['failed']} of "
+                    f"{stats['total']}). Please send the add-on log to the developer; meanwhile "
+                    "use Advanced → cookie import.")
+            if not raw:
+                raise ValueError("No Google cookies were saved by the sign-in window. Click Sign in "
+                                 "again and finish signing in before clicking Done.")
             raise ValueError("That window wasn't signed in to YouTube yet. Click Sign in again, "
                              "finish signing in until YouTube's home page shows, then click Done.")
         profile = await self.yt.whoami(cookie_map(cookies))

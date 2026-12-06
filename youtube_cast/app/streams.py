@@ -256,11 +256,24 @@ class Resolver:
             info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
 
         formats = info.get("requested_formats") or [info]
+        if info.get("is_live"):
+            # Live: one HLS playlist with video AND audio together (the TV
+            # plays it directly). yt-dlp would otherwise pick separate
+            # video-only and audio-only playlists.
+            muxed = [f for f in info.get("formats") or []
+                     if "m3u8" in (f.get("protocol") or "")
+                     and (f.get("vcodec") or "none") != "none" and (f.get("acodec") or "none") != "none"]
+            fit = [f for f in muxed if (f.get("height") or 0) <= int(quality)] or muxed
+            if fit:
+                formats = [max(fit, key=lambda f: ((f.get("height") or 0), f.get("fps") or 0,
+                                                   f.get("tbr") or 0))]
         inputs = [{
             "url": f["url"],
             "headers": f.get("http_headers") or {},
             "size": f.get("filesize"),
             "protocol": f.get("protocol") or "https",
+            "vcodec": f.get("vcodec"), "acodec": f.get("acodec"),
+            "width": f.get("width"), "height": f.get("height"), "tbr": f.get("tbr"),
         } for f in formats]
         hls = any("m3u8" in i["protocol"] for i in inputs)
         vcodec = (formats[0].get("vcodec") or "").lower()

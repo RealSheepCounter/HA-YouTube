@@ -10,6 +10,7 @@ from collections import deque
 from pathlib import Path
 
 import aiohttp
+import yarl
 from aiohttp import web
 
 from . import browser
@@ -91,7 +92,7 @@ async def guard(request: web.Request, handler):
     but each URL carries a random per-video token."""
     path = request.path
     remote = request.remote or ""
-    if path.startswith("/stream/"):
+    if path.startswith(("/stream/", "/hls/")):
         return await handler(request)
     if path.startswith("/raw/"):
         if remote not in LOOPBACK:
@@ -608,6 +609,162 @@ class App:
             return None
         return round(self._speed, 1)
 
+    # ---- live streams: YouTube's HLS, relayed to the TV ---------------------------
+    @staticmethod
+    def _hls_allowed(url: str) -> bool:
+        from urllib.parse import urlsplit
+        u = urlsplit(url)
+        host = (u.hostname or "").lower()
+        return u.scheme == "https" and host.endswith(("googlevideo.com", "youtube.com"))
+
+    def rewrite_playlist(self, token: str, base: str, text: str) -> str:
+        """Point every playlist/segment URL in an HLS playlist at this add-on,
+        so the TV fetches through it (YouTube's URLs are tied to this
+        machine's requests and send no CORS headers)."""
+        import base64
+        from urllib.parse import urljoin
+
+        def wrap(url: str, playlist: bool) -> str:
+            enc = base64.urlsafe_b64encode(urljoin(base, url).encode()).decode()
+            return f"/hls/{token}/{'p.m3u8' if playlist else 's.ts'}?u={enc}"
+
+        # A URL line is a playlist only right after #EXT-X-STREAM-INF; after
+        # #EXTINF it's a segment (YouTube's segment URLs contain ".m3u8" too).
+        out, next_is_variant = [], False
+        for line in text.splitlines():
+            s = line.strip()
+            if not s:
+                out.append(line)
+                continue
+            if s.startswith("#"):
+                if s.startswith("#EXT-X-STREAM-INF"):
+                    next_is_variant = True
+                if 'URI="' in s:
+                    head, rest = s.split('URI="', 1)
+                    uri, tail = rest.split('"', 1)
+                    is_pl = s.startswith(("#EXT-X-MEDIA", "#EXT-X-I-FRAME-STREAM-INF"))
+                    s = f'{head}URI="{wrap(uri, is_pl)}"{tail}'
+                out.append(s)
+                continue
+            out.append(wrap(s, next_is_variant))
+            next_is_variant = False
+        return "\n".join(out) + "\n"
+
+    def _hls_target(self, request: web.Request):
+        import base64
+        res = self.player.streams.get(request.match_info["token"])
+        if not res or not res.get("hls"):
+            raise web.HTTPNotFound()
+        inp = res["inputs"][0]
+        u = request.query.get("u")
+        if u:
+            try:
+                url = base64.urlsafe_b64decode(u.encode()).decode()
+            except Exception:  # noqa: BLE001
+                raise web.HTTPBadRequest()
+        else:
+            url = inp["url"]
+        if not self._hls_allowed(url):
+            raise web.HTTPForbidden()
+        return res, inp, url
+
+    def master_playlist(self, token: str, res: dict) -> str:
+        """Live streams often come as separate video and audio playlists:
+        tie them together in one master playlist for the TV."""
+        v, a = res["inputs"][0], res["inputs"][1]
+        def wrap(u):
+            import base64
+            return f"/hls/{token}/p.m3u8?u={base64.urlsafe_b64encode(u.encode()).decode()}"
+        codecs = ",".join(c for c in (v.get("vcodec"), a.get("acodec") or "mp4a.40.2")
+                          if c and c != "none")
+        bw = int(((v.get("tbr") or 4000) + (a.get("tbr") or 128)) * 1000)
+        res_attr = f",RESOLUTION={v['width']}x{v['height']}" if v.get("width") and v.get("height") else ""
+        return ("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-INDEPENDENT-SEGMENTS\n"
+                f'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Audio",DEFAULT=YES,AUTOSELECT=YES,URI="{wrap(a["url"])}"\n'
+                f'#EXT-X-STREAM-INF:BANDWIDTH={bw},CODECS="{codecs}"{res_attr},AUDIO="aud"\n'
+                f"{wrap(v['url'])}\n")
+
+    async def hls_playlist(self, request: web.Request) -> web.Response:
+        res, inp, url = self._hls_target(request)
+        if not request.query.get("u") and len(res["inputs"]) > 1:
+            return web.Response(text=self.master_playlist(request.match_info["token"], res), headers={
+                "Content-Type": "application/vnd.apple.mpegurl",
+                "Access-Control-Allow-Origin": "*",
+                "Cache-Control": "no-store",
+            })
+        last = None
+        for attempt in range(3):
+            try:
+                async with self.session.get(yarl.URL(url, encoded=True), headers=inp.get("headers") or {},
+                                            timeout=aiohttp.ClientTimeout(total=15)) as r:
+                    if r.status != 200:
+                        last = f"HTTP {r.status}"
+                        await asyncio.sleep(0.5)
+                        continue
+                    text = await r.text()
+                    final = str(r.url)
+                    break
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                last = str(exc)
+                await asyncio.sleep(0.5)
+        else:
+            _LOGGER.warning("Live playlist failed: %s", last)
+            raise web.HTTPBadGateway()
+        body = self.rewrite_playlist(request.match_info["token"], final, text)
+        return web.Response(text=body, headers={
+            "Content-Type": "application/vnd.apple.mpegurl",
+            "Access-Control-Allow-Origin": "*",
+            "Cache-Control": "no-store",
+        })
+
+    async def hls_segment(self, request: web.Request) -> web.StreamResponse:
+        res, inp, url = self._hls_target(request)
+        headers = dict(inp.get("headers") or {})
+        if request.headers.get("Range"):
+            headers["Range"] = request.headers["Range"]
+        for attempt in range(3):
+            try:
+                # encoded=True: keep YouTube's URL byte-for-byte (its signature covers it)
+                r = await self.session.get(yarl.URL(url, encoded=True), headers=headers,
+                                           timeout=aiohttp.ClientTimeout(total=30, sock_read=20))
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                await asyncio.sleep(0.4)
+                continue
+            if r.status >= 400 and attempt < 2:
+                r.release()
+                await asyncio.sleep(0.4)
+                continue
+            break
+        else:
+            raise web.HTTPBadGateway()
+        try:
+            resp = web.StreamResponse(status=r.status, headers={
+                "Content-Type": r.headers.get("Content-Type", "video/mp2t"),
+                "Access-Control-Allow-Origin": "*",
+                "Cache-Control": "no-store",
+                **({"Content-Length": r.headers["Content-Length"]} if "Content-Length" in r.headers else {}),
+                **({"Content-Range": r.headers["Content-Range"]} if "Content-Range" in r.headers else {}),
+            })
+            await resp.prepare(request)
+            started = time.monotonic()
+            total = 0
+            async for chunk in r.content.iter_chunked(256 * 1024):
+                total += len(chunk)
+                await resp.write(chunk)
+            self._record_speed(total, time.monotonic() - started)
+            return resp
+        except (ConnectionResetError, aiohttp.ClientError, asyncio.TimeoutError):
+            return resp
+        finally:
+            r.release()
+
+    async def hls_options(self, request: web.Request) -> web.Response:
+        return web.Response(headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+            "Access-Control-Allow-Headers": "Range, Content-Type",
+        })
+
     async def raw(self, request: web.Request) -> web.StreamResponse:
         """Range-capable proxy of one YouTube stream for ffmpeg. Reads ahead
         with several requests in flight so the TV never waits on YouTube."""
@@ -694,6 +851,9 @@ def build_app() -> web.Application:
         r.add_static("/novnc", NOVNC, follow_symlinks=True)
     r.add_get(r"/stream/{token}.{ext:mp4|webm}", a.stream)
     r.add_get("/raw/{token}/{idx:\\d+}", a.raw)
+    r.add_get("/hls/{token}/p.m3u8", a.hls_playlist)
+    r.add_get("/hls/{token}/s.ts", a.hls_segment)
+    r.add_route("OPTIONS", "/hls/{token}/{rest:.*}", a.hls_options)
     return app
 
 

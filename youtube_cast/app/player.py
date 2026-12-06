@@ -135,11 +135,19 @@ class Player:
             self.last_pos = self.offset
             # +10 ms so the seek lands on that keyframe, not the one before it
             seek = self.offset + 0.01 if self.offset > 0 else 0.0
-            url = (f"http://{self._stream_host()}:{PORT}/stream/{self.token}.{res['ext']}"
-                   f"?start={seek:.3f}&n={secrets.token_hex(3)}")
+            if res["live"] and res["hls"]:
+                # Live: hand the TV YouTube's HLS (relayed through the add-on);
+                # its player handles live buffering and the live edge itself.
+                url = (f"http://{self._stream_host()}:{PORT}/hls/{self.token}/p.m3u8"
+                       f"?n={secrets.token_hex(3)}")
+                content_type = "application/x-mpegURL"
+            else:
+                url = (f"http://{self._stream_host()}:{PORT}/stream/{self.token}.{res['ext']}"
+                       f"?start={seek:.3f}&n={secrets.token_hex(3)}")
+                content_type = f"video/{res['ext']}"
             self.content_id = url
             await self.cast.play(
-                url, f"video/{res['ext']}", res["title"], res["channel"], res["thumb"],
+                url, content_type, res["title"], res["channel"], res["thumb"],
                 max(0.0, res["duration"] - self.offset), res["live"],
             )
 
@@ -274,7 +282,19 @@ class Player:
         dur = self.current["duration"] if self.current else 0
         live = self.current["live"] if self.current else False
         ended_early = dur and not live and self.last_pos < dur - 20
-        if reason in ("FINISHED", "ERROR") and ended_early and self._resume_attempts < 3:
+        if live and reason in ("FINISHED", "ERROR") and self._resume_attempts < 3:
+            # A live stream doesn't "finish" while it's on air: reconnect with a
+            # fresh stream address instead of jumping to another video.
+            self._resume_attempts += 1
+            _LOGGER.warning("Live stream stopped (%s), reconnecting (try %d)", reason,
+                            self._resume_attempts)
+            self.resolver.forget(self.current["id"])
+            self.token = None
+            asyncio.get_running_loop().create_task(self._load(self.index, new=False))
+        elif live and reason in ("FINISHED", "ERROR"):
+            self.error = "The live stream stopped and couldn't be reconnected."
+            self.say(self.error)
+        elif reason in ("FINISHED", "ERROR") and ended_early and self._resume_attempts < 3:
             # The stream dropped mid-video. Pick up where it stopped.
             self._resume_attempts += 1
             _LOGGER.warning("Stream ended early at %.0fs, resuming", self.last_pos)

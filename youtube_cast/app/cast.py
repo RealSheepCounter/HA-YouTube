@@ -149,7 +149,11 @@ class CastManager:
             "subtitle": subtitle,
             "images": [{"url": image}],
         }
-        media_info = {"duration": duration} if duration and not live else None
+        media_info = {"duration": duration} if duration and not live else {}
+        if "mpegurl" in content_type.lower():
+            # YouTube's live HLS uses MPEG-TS segments
+            media_info.update({"hlsSegmentFormat": "ts_aac", "hlsVideoSegmentFormat": "mpeg2_ts"})
+        media_info = media_info or None
         await self._run(lambda: mc.play_media(
             url, content_type, title=title, thumb=image,
             stream_type="LIVE" if live else "BUFFERED",

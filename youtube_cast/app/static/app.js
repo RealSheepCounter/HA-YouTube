@@ -247,9 +247,9 @@ document.addEventListener("click", (e) => {
   const c = e.target.closest("[data-close]");
   if (c) $("#" + c.dataset.close).hidden = true;
 });
-$$(".modal").forEach((m) => m.addEventListener("click", (e) => { if (e.target === m) m.hidden = true; }));
+$$(".modal").forEach((m) => m.addEventListener("click", (e) => { if (e.target === m && m.id !== "signin") m.hidden = true; }));
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") $$(".modal, .drawer").forEach((m) => (m.hidden = true));
+  if (e.key === "Escape") $$(".modal, .drawer").forEach((m) => { if (m.id !== "signin") m.hidden = true; });
   if (e.key === " " && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName) && player?.current) {
     e.preventDefault(); control("toggle");
   }
@@ -276,7 +276,8 @@ function renderQualityMenu() {
     ? `Now: ${st.height}p${st.fps ? " " + Math.round(st.fps) + "fps" : ""} ${st.codec}${st.kbps ? ` · ${(st.kbps / 1000).toFixed(1)} Mbps` : ""}` : "";
   $("#qualityMenu").innerHTML = `<div class="mh">Max quality</div>` +
     QUALITIES.map(([v, l]) => `<button class="mi${p?.quality === v ? " on" : ""}" data-quality="${v}">${l}${p?.quality === v ? "<span>✓</span>" : ""}</button>`).join("") +
-    (now ? `<div class="mh">${esc(now)}</div>` : "");
+    (now ? `<div class="mh">${esc(now)}</div>` : "") +
+    (p?.download_mbps ? `<div class="mh">Downloading from YouTube at ${p.download_mbps} Mbps</div>` : "");
 }
 $("#qualityBtn").addEventListener("click", (e) => {
   e.stopPropagation();
@@ -319,6 +320,7 @@ function renderPlayer() {
   $("#qualityBtn").textContent = st?.height ? `${st.height}p${st.fps > 30 ? Math.round(st.fps) : ""} ${st.codec}` : `${p.quality}p`;
   $("#qualityBtn").title = st?.kbps ? `${(st.kbps / 1000).toFixed(1)} Mbps` : "Video quality";
   if (!$("#qualityMenu").hidden) renderQualityMenu();
+  renderAccountBadge(st);
   $("#playIcon").setAttribute("d", p.status === "playing" || p.status === "buffering"
     ? "M6 5h4v14H6zm8 0h4v14h-4z" : "M8 5v14l11-7z");
 
@@ -389,15 +391,26 @@ const ACCOUNT_TEXT = {
   playback: { title: "Playback account", desc: "Optional spare account, used to play videos when YouTube insists on a sign-in (age-restricted videos). Don't use your main account here." },
 };
 
+function ago(ts) {
+  const m = Math.round((Date.now() / 1000 - ts) / 60);
+  return m < 2 ? "just now" : m < 90 ? `${m} min ago` : m < 48 * 60 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`;
+}
+function accountStatus(a) {
+  const how = a.method === "browser" ? "Signed in with Google, kept fresh automatically" : "Imported cookies";
+  if (a.status === "expired")
+    return `<span class="acct-status bad">Sign-in expired. Click Sign in again.</span>`;
+  return `<span class="acct-status ok">✓ Working</span> · ${how}${a.checked ? ` · checked ${ago(a.checked)}` : ""}`;
+}
+
 function renderAccounts(accounts) {
   for (const slot of ["browse", "playback"]) {
     const a = accounts[slot], t = ACCOUNT_TEXT[slot];
     $(`#acct-${slot}`).innerHTML = `
       ${a.signed_in && a.photo ? `<img src="${esc(a.photo)}" alt="">` : `<div class="avatar-empty">${slot === "browse" ? "★" : "▶"}</div>`}
       <div class="who"><b>${t.title}</b>${a.signed_in ? ` · ${esc(a.name)} <small>${esc(a.handle || "")}</small>` : ""}
-        <small>${a.signed_in ? "" : t.desc}</small></div>
+        <small>${a.signed_in ? accountStatus(a) : t.desc}</small></div>
       ${a.signed_in
-        ? `<button data-signin="${slot}">Change</button><button class="link" data-signout="${slot}">Remove</button>`
+        ? `<button data-signin="${slot}" class="${a.status === "expired" ? "primary" : ""}">${a.status === "expired" ? "Sign in again" : "Change"}</button><button class="link" data-signout="${slot}">Remove</button>`
         : `<button class="primary" data-signin="${slot}">Sign in</button>`}`;
   }
 }
@@ -516,6 +529,8 @@ document.addEventListener("click", async (e) => {
     $("#signinWhich").textContent = signinSlot === "browse" ? "your main account" : "your spare playback account";
     $("#cookieText").value = "";
     $("#signinMsg").textContent = "";
+    showSigninStep("choose");
+    $("#browserStart").hidden = cfg && cfg.browser_signin === false;
     $("#signin").hidden = false;
   }
   const so = e.target.closest("[data-signout]");
@@ -563,3 +578,108 @@ $("#signinSave").addEventListener("click", async () => {
   } catch { /* fall through */ }
   go("feed", "home");
 })();
+
+
+// ---------------------------------------------------------------- playback account badge
+function renderAccountBadge(st) {
+  const b = $("#acctBadge");
+  b.hidden = !st;
+  if (!st) return;
+  const pb = cfg?.accounts?.playback || {};
+  b.classList.toggle("used", !!st.used_account);
+  b.innerHTML = st.used_account
+    ? (pb.photo ? `<img src="${esc(pb.photo)}" alt="">` : "▶")
+    : `<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zm0 2c-3 0-8 1.5-8 4v2h16v-2c0-2.5-5-4-8-4z" opacity=".55"/></svg>`;
+  b.title = st.account_note || (st.used_account ? "Played with the playback account" : "Played without an account");
+}
+$("#acctBadge").addEventListener("click", () => toast($("#acctBadge").title));
+
+// ---------------------------------------------------------------- built-in sign-in browser
+function showSigninStep(step) {
+  $("#signinChoose").hidden = step !== "choose";
+  $("#signinBrowser").hidden = step !== "browser";
+  $("#signinPanel").classList.toggle("wide-panel", step === "browser");
+  if (step !== "browser") $("#vncFrame").src = "about:blank";
+}
+function vncUrl() {
+  const base = location.pathname.replace(/[^/]*$/, "").replace(/^\//, "");
+  const q = new URLSearchParams({ path: base + "vnc/ws", autoconnect: "1", scale: "true", resize: "scale", reconnect: "1" });
+  return `novnc/vnc_lite.html?${q}`;
+}
+$("#browserStart").addEventListener("click", async () => {
+  const msg = $("#signinMsg");
+  msg.className = "msg"; msg.textContent = "Opening the sign-in window…";
+  try {
+    await api(`api/signin/${signinSlot}/start`, { method: "POST" });
+    showSigninStep("browser");
+    $("#vncFrame").src = vncUrl();
+    msg.textContent = "";
+  } catch (e) { msg.className = "msg err"; msg.textContent = e.message; }
+});
+$("#browserDone").addEventListener("click", async () => {
+  const msg = $("#signinMsg");
+  msg.className = "msg"; msg.textContent = "Saving your sign-in…";
+  $("#browserDone").disabled = true;
+  try {
+    const r = await api(`api/signin/${signinSlot}/finish`, { method: "POST" });
+    renderAccounts(r.accounts);
+    if (cfg) cfg.accounts = r.accounts;
+    showSigninStep("choose");
+    const a = r.accounts[signinSlot];
+    msg.className = r.warning ? "msg err" : "msg ok";
+    msg.textContent = `Signed in as ${a.name}${a.handle ? ` (${a.handle})` : ""}.` + (r.warning ? " " + r.warning : "");
+    if (signinSlot === "browse") load();
+    if (!r.warning) setTimeout(() => ($("#signin").hidden = true), 1600);
+  } catch (e) {
+    msg.className = "msg err"; msg.textContent = e.message;
+    showSigninStep("choose");
+  } finally { $("#browserDone").disabled = false; }
+});
+async function cancelBrowser() {
+  showSigninStep("choose");
+  try { await api("api/signin/cancel", { method: "POST" }); } catch { /* already closed */ }
+}
+$("#browserCancel").addEventListener("click", cancelBrowser);
+$("#signinClose").addEventListener("click", () => { $("#signin").hidden = true; cancelBrowser(); });
+
+// ---- Check playback (diagnostics) ----
+$("#diagBtn").addEventListener("click", async () => {
+  const btn = $("#diagBtn"), out = $("#diagOut");
+  btn.disabled = true; btn.textContent = "Checking…";
+  out.innerHTML = "";
+  try {
+    const d = await api("api/diagnostics");
+    const want = parseInt(d.quality || "1080", 10);
+    const row = (k, v, cls = "") => `<tr><td>${esc(k)}</td><td class="${cls}">${v}</td></tr>`;
+    let html = "<table>";
+    html += row("yt-dlp", esc(d.yt_dlp));
+    html += row("JS challenge solver", esc(d.yt_dlp_ejs), /missing/.test(d.yt_dlp_ejs) ? "bad" : "");
+    html += row("Node.js", esc(d.node), /not available/.test(d.node) ? "bad" : "");
+    html += row("PO tokens", esc(d.po_tokens), /running/.test(d.po_tokens) ? "good" : "bad");
+    html += row("Download speed", d.download_mbps ? `${d.download_mbps} Mbit/s (last video)` : "play a video first");
+    html += row("Selected quality", `${want}p`);
+    html += "</table>";
+    let advice = [];
+    for (const r of d.extraction || []) {
+      const best = Object.entries(r.best || {}).sort((a, b) => b[1] - a[1]);
+      const top = best.length ? best[0][1] : 0;
+      const list = best.map(([c, h]) => `${esc(c)} ${h}p`).join(" · ") || "nothing";
+      html += `<p><b>${esc(r.mode)}</b> <span class="hint small">(${r.seconds}s, test video up to 2160p)</span><br>`;
+      html += r.error ? `<span class="bad">Failed: ${esc(r.error)}</span>` :
+        `<span class="${top >= Math.min(want, 2160) ? "good" : "bad"}">${list}</span>`;
+      html += "</p>";
+      const warns = (r.warnings || []).filter((w, i, a) => a.indexOf(w) === i);
+      if (warns.length) html += `<ul>${warns.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>`;
+      if (warns.some((w) => /challenge|signature|nsig|n function/i.test(w)))
+        advice.push("YouTube's JS challenge couldn't be solved, which hides the high resolutions. Turn on “Update yt-dlp on start” in the add-on's Configuration tab and restart the add-on.");
+      if (warns.some((w) => /po.?token|bgutil/i.test(w)))
+        advice.push("PO tokens failed. Restart the add-on; if it keeps happening, check the add-on log.");
+    }
+    if (advice.length) html += `<p class="bad">${[...new Set(advice)].map(esc).join("<br>")}</p>`;
+    out.innerHTML = html;
+  } catch (e) {
+    out.innerHTML = `<p class="bad">Check failed: ${esc(e.message)}</p>`;
+  } finally {
+    btn.disabled = false; btn.textContent = "Run check";
+  }
+});

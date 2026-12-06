@@ -52,7 +52,33 @@ def short_codec(vcodec: str) -> str:
     return v.split(".")[0].upper() or "?"
 
 
-AUTH_HINTS = ("sign in", "age", "bot", "login", "members", "private")
+AUTH_HINTS = ("sign in", "age-restricted", "confirm your age", "bot", "login",
+              "members", "private")
+
+
+class _YtdlpLog:
+    """Send yt-dlp's warnings to the add-on log (they explain throttling,
+    PO-token and signature problems)."""
+
+    def __init__(self, collect: list | None = None):
+        self.collect = collect
+
+    def debug(self, msg: str) -> None:
+        if msg.startswith("[debug] "):
+            return
+
+    def info(self, msg: str) -> None:
+        pass
+
+    def warning(self, msg: str) -> None:
+        _LOGGER.warning("yt-dlp: %s", msg)
+        if self.collect is not None:
+            self.collect.append(msg)
+
+    def error(self, msg: str) -> None:
+        _LOGGER.error("yt-dlp: %s", msg)
+        if self.collect is not None:
+            self.collect.append(msg)
 
 
 def _needs_auth(message: str) -> bool:
@@ -99,22 +125,99 @@ class Resolver:
             attempts = [None, cookie]
 
         error: Exception | None = None
-        for cookiefile in attempts:
+        best_low: dict | None = None
+        for n, cookiefile in enumerate(attempts):
             try:
-                return self._run(video_id, cookiefile, quality, codec)
+                res = self._run(video_id, cookiefile, quality, codec)
             except DownloadError as exc:
                 error = exc
                 if cookiefile is None and not _needs_auth(str(exc)):
                     break
+                continue
+            # Signed out, YouTube sometimes only hands out low-resolution
+            # formats. If so, and a playback account exists, try it as well.
+            low = (res.get("height") or 0) < min(int(quality), 720)
+            if low and cookiefile is None and n + 1 < len(attempts):
+                _LOGGER.warning("Only %sp available signed out for %s, trying the playback account",
+                                res.get("height"), video_id)
+                best_low = res
+                continue
+            if best_low and (best_low.get("height") or 0) >= (res.get("height") or 0):
+                res = best_low
+            name = self.accounts.info()["playback"].get("name") or "playback account"
+            if cookiefile and n > 0:
+                res["account_note"] = f"YouTube required a sign-in, so this played with {name}"
+            elif cookiefile:
+                res["account_note"] = f"Played with {name} (set to always use it)"
+            elif cookie:
+                res["account_note"] = "Played without an account (YouTube didn't ask for one)"
+            else:
+                res["account_note"] = "Played without an account (no playback account set up)"
+            res["account_name"] = name if cookiefile else None
+            return res
+        if best_low:
+            best_low["account_note"] = "Played without an account (low resolution was all YouTube offered)"
+            best_low["account_name"] = None
+            return best_low
         message = re.sub(r"^ERROR:\s*(\[[^\]]+\]\s*)*", "", str(error or "Unknown error"))
         raise RuntimeError(message.split("\n")[0])
+
+    def _opts(self, cookiefile: str | None, log: _YtdlpLog | None = None) -> dict:
+        opts = {
+            "quiet": True,
+            "no_warnings": False,
+            "logger": log or _YtdlpLog(),
+            "skip_download": True,
+            "noplaylist": True,
+            "cachedir": str(DATA_DIR / "yt-dlp-cache"),
+            "js_runtimes": {"node": {}},
+        }
+        pot_url = os.environ.get("BGUTIL_URL")
+        if pot_url:
+            opts["extractor_args"] = {"youtubepot-bgutilhttp": {"base_url": [pot_url]}}
+        if cookiefile:
+            opts["cookiefile"] = cookiefile
+        return opts
+
+    def diagnose(self, video_id: str = "aqz-KE-bpKQ") -> list[dict]:
+        """What YouTube offers for one video, signed out and with the playback
+        account: best height per codec, plus every yt-dlp warning."""
+        from yt_dlp import YoutubeDL
+
+        results = []
+        modes = [("Signed out", None)]
+        if self.accounts.has("playback"):
+            name = self.accounts.info()["playback"].get("name") or "playback account"
+            modes.append((f"Playback account ({name})", self.accounts.cookie_file("playback")))
+        for label, cookiefile in modes:
+            warnings: list[str] = []
+            row = {"mode": label, "best": {}, "warnings": warnings, "error": None}
+            t0 = time.monotonic()
+            try:
+                opts = self._opts(cookiefile, _YtdlpLog(warnings))
+                opts["format"] = "best"
+                with YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
+                for f in info.get("formats") or []:
+                    if not f.get("height") or (f.get("vcodec") or "none") == "none":
+                        continue
+                    c = short_codec(f.get("vcodec") or "")
+                    if "m3u8" in (f.get("protocol") or ""):
+                        c += " (HLS)"
+                    row["best"][c] = max(row["best"].get(c, 0), f["height"])
+            except Exception as exc:  # noqa: BLE001 - shown to the user
+                row["error"] = str(exc).split("\n")[0]
+            row["seconds"] = round(time.monotonic() - t0, 1)
+            results.append(row)
+        return results
 
     def _run(self, video_id: str, cookiefile: str | None, quality: str, codec: str) -> dict:
         from yt_dlp import YoutubeDL
 
         opts = {
             "quiet": True,
-            "no_warnings": True,
+            "no_warnings": False,
+            "logger": _YtdlpLog(),
             "skip_download": True,
             "noplaylist": True,
             "format": format_string(quality, codec),
@@ -165,13 +268,25 @@ class Resolver:
 
 def ffmpeg_args(token: str, res: dict, start: float, audio_delay_ms: int = 0) -> list[str]:
     """audio_delay_ms > 0 plays audio later, < 0 plays it earlier (separate streams only)."""
+    # NOTE: callers pass a `start` that is exactly a video keyframe (see
+    # keyframe_before). Video can only start at a keyframe; if audio started
+    # anywhere else, MP4/WebM would put them seconds apart.
+    #
+    # Audio delay is applied by starting the audio input earlier/later than
+    # the video (fragmented MP4 drops -itsoffset, so that can't be used).
+    # Only when audio would have to start before 0 is it padded instead.
     args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
     two = len(res["inputs"]) > 1
+    seekable = not res["live"] and not res["hls"]
+    delay = audio_delay_ms / 1000 if two and seekable else 0.0
+    vstart = start if start > 0 and not res["live"] else 0.0
+    webm = res["ext"] == "webm"
+    # WebM honours -itsoffset; seeking its audio separately is imprecise.
+    astart = vstart if webm else vstart - delay
+    pad = 0.0
+    if astart < 0:
+        pad, astart = -astart, 0.0
     for idx, inp in enumerate(res["inputs"]):
-        if two and audio_delay_ms:
-            # Offset the audio input to delay it, or the video input to advance audio.
-            if (idx == 1 and audio_delay_ms > 0) or (idx == 0 and audio_delay_ms < 0):
-                args += ["-itsoffset", f"{abs(audio_delay_ms) / 1000:.3f}"]
         if res["hls"]:
             hdrs = "".join(f"{k}: {v}\r\n" for k, v in inp["headers"].items())
             if hdrs:
@@ -179,17 +294,63 @@ def ffmpeg_args(token: str, res: dict, start: float, audio_delay_ms: int = 0) ->
             src = inp["url"]
         else:
             src = f"http://127.0.0.1:{PORT}/raw/{token}/{idx}"
-        if start > 0 and not res["live"]:
-            args += ["-ss", f"{start:.2f}"]
+        at = astart if (two and idx == 1) else vstart
+        if webm and delay and ((idx == 1 and delay > 0) or (idx == 0 and delay < 0)):
+            args += ["-itsoffset", f"{abs(delay):.3f}"]
+        if at > 0:
+            args += ["-ss", f"{at:.3f}"]
         args += ["-i", src]
-    if len(res["inputs"]) > 1:
+    if two:
         args += ["-map", "0:v:0", "-map", "1:a:0"]
-    args += ["-c", "copy"]
-    if res["ext"] == "webm":
+    if two and pad and not webm:
+        # MP4 can't start audio late with -c copy: pad it with silence.
+        ms = int(round(pad * 1000))
+        args += ["-c:v", "copy", "-af", f"adelay={ms}:all=1", "-c:a", "aac", "-b:a", "256k"]
+    else:
+        args += ["-c", "copy"]
+    # never let one stream run ahead of the other in the output
+    args += ["-max_interleave_delta", "0"]
+    if webm:
         args += ["-f", "webm"]
     else:
         args += ["-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof"]
     return args + ["pipe:1"]
+
+
+def keyframe_cmd(source: str, start: float, ffmpeg: str = "ffmpeg") -> list[str]:
+    """ffmpeg command printing the first video packet after seeking to `start`,
+    which is the keyframe at or before it."""
+    return [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-ss", f"{start:.3f}", "-i", source, "-map", "0:v:0", "-c", "copy",
+            "-frames:v", "1", "-copyts", "-f", "framecrc", "-"]
+
+
+def parse_keyframe(output: str) -> float | None:
+    tb = None
+    for line in output.splitlines():
+        if line.startswith("#tb 0:"):
+            n, d = line.split(":", 1)[1].strip().split("/")
+            tb = int(n) / int(d)
+        elif line[:1].isdigit() and tb:
+            return int(line.split(",")[2]) * tb
+    return None
+
+
+async def keyframe_before(token: str, res: dict, start: float) -> float | None:
+    """The video keyframe at or before `start`. Seeking audio AND video to
+    exactly this point is what keeps them in sync after a seek."""
+    if start <= 0 or res["hls"] or res["live"]:
+        return None
+    proc = await asyncio.create_subprocess_exec(
+        *keyframe_cmd(f"http://127.0.0.1:{PORT}/raw/{token}/0", start),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), 10)
+    except asyncio.TimeoutError:
+        proc.kill()
+        return None
+    k = parse_keyframe(out.decode())
+    return k if k is not None and start - 30 <= k <= start + 0.05 else None
 
 
 async def probe_size(session: aiohttp.ClientSession, inp: dict) -> int | None:

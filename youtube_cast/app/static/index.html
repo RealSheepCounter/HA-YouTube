@@ -56,6 +56,7 @@
       </div>
       <label class="vol" title="TV volume"><svg viewBox="0 0 24 24"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 8v8a4.5 4.5 0 0 0 2.5-4z"/></svg><input id="vol" type="range" min="0" max="100" value="30"></label>
       <button class="toggle" id="autoplayBtn" title="Autoplay">Autoplay</button>
+      <span id="acctBadge" class="acct-badge" hidden></span>
       <button class="icon" id="queueBtn" title="Queue"><svg viewBox="0 0 24 24"><path d="M3 6h12v2H3zm0 4h12v2H3zm0 4h8v2H3zm14-4v6.2a3 3 0 1 0 2 2.8V12h3v-2z"/></svg></button>
     </div>
   </div>
@@ -168,6 +169,13 @@
     </section>
 
     <section>
+      <h3>Check playback</h3>
+      <p class="hint">Shows the best resolution YouTube offers right now (signed out and with the playback account), and why it might be low. Takes about 10–20 seconds.</p>
+      <button class="toggle" id="diagBtn">Run check</button>
+      <div id="diagOut" class="diag"></div>
+    </section>
+
+    <section>
       <h3>Advanced</h3>
       <label class="row">Stream address override
         <input id="s-stream_host" placeholder="auto (e.g. 192.168.1.10)"></label>
@@ -178,21 +186,41 @@
 
 <!-- Sign-in wizard -->
 <div id="signin" class="modal" hidden>
-  <div class="panel narrow">
-    <div class="panel-head"><h2 id="signinTitle">Sign in</h2><button class="icon" data-close="signin">✕</button></div>
-    <p class="hint">Google doesn't let other apps sign in to the YouTube home feed, so this imports the sign-in from a browser instead. It takes about a minute.</p>
-    <ol class="steps">
-      <li>In Brave, install the extension <b>Get cookies.txt LOCALLY</b> from the Chrome Web Store, and allow it in private windows.</li>
-      <li>Open a <b>new private window</b> and sign in to <b>youtube.com</b> with <b id="signinWhich">the account</b>.</li>
-      <li>On youtube.com, click the extension and choose <b>Export</b> (or Copy).</li>
-      <li><b>Close the private window</b> without signing out. This keeps the sign-in valid here.</li>
-      <li>Paste the file contents below, or upload the file.</li>
-    </ol>
-    <textarea id="cookieText" rows="6" placeholder="# Netscape HTTP Cookie File&#10;.youtube.com	TRUE	/	TRUE	..."></textarea>
-    <div class="signin-actions">
-      <label class="filebtn">Upload cookies.txt<input type="file" id="cookieFile" accept=".txt,text/plain"></label>
-      <button class="primary" id="signinSave">Verify &amp; save</button>
+  <div class="panel narrow" id="signinPanel">
+    <div class="panel-head"><h2 id="signinTitle">Sign in</h2><button class="icon" id="signinClose">✕</button></div>
+
+    <div id="signinChoose">
+      <p class="hint">Sign in with <b id="signinWhich">the account</b>. A normal Chrome window opens right here, and you sign in to Google the usual way, 2-step verification included.</p>
+      <button class="primary wide" id="browserStart">Sign in with Google</button>
+      <p class="hint small">The window runs inside the add-on, and the sign-in is stored only in the add-on's private storage. Once signed in, the add-on keeps the sign-in fresh on its own.</p>
+      <details class="advanced">
+        <summary>Advanced: import cookies from your own browser instead</summary>
+        <ol class="steps">
+          <li>In Brave, install the extension <b>Get cookies.txt LOCALLY</b> and allow it in private windows.</li>
+          <li>Open a <b>new private window</b> and sign in to <b>youtube.com</b>.</li>
+          <li>On youtube.com, click the extension and choose <b>Export</b>.</li>
+          <li><b>Close the private window</b> without signing out.</li>
+          <li>Paste the file below, or upload it.</li>
+        </ol>
+        <textarea id="cookieText" rows="5" placeholder="# Netscape HTTP Cookie File"></textarea>
+        <div class="signin-actions">
+          <label class="filebtn">Upload cookies.txt<input type="file" id="cookieFile" accept=".txt,text/plain"></label>
+          <button id="signinSave">Verify &amp; save</button>
+        </div>
+      </details>
     </div>
+
+    <div id="signinBrowser" hidden>
+      <div class="vnc-wrap"><iframe id="vncFrame" title="Sign-in browser"></iframe></div>
+      <div class="signin-actions">
+        <span class="hint">Sign in until YouTube's home page appears, then click <b>Done</b>.</span>
+        <span>
+          <button id="browserCancel">Cancel</button>
+          <button class="primary" id="browserDone">Done</button>
+        </span>
+      </div>
+    </div>
+
     <p id="signinMsg" class="msg"></p>
   </div>
 </div>

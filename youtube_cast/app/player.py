@@ -12,7 +12,7 @@ import aiohttp
 
 from .cast import CastManager
 from .settings import PORT, Settings
-from .streams import Resolver
+from .streams import Resolver, keyframe_before
 from .youtube import YouTube, make_item, thumb
 
 _LOGGER = logging.getLogger(__name__)
@@ -55,7 +55,12 @@ class Player:
         self._advance_task: asyncio.Task | None = None
         self._resume_attempts = 0
         self._fallback_tried = False
+        self._retried_load = False
+        self._codec_override: dict[str, str] = {}  # video id -> codec, for this session only
         self._tick_task: asyncio.Task | None = None
+
+    # Set by main.py: returns the measured YouTube download speed.
+    download_mbps = staticmethod(lambda: None)
 
     def start(self) -> None:
         self._tick_task = asyncio.get_running_loop().create_task(self._tick())
@@ -106,7 +111,7 @@ class Player:
         self.error = None
         try:
             await self._ensure_tv()
-            res = await self.resolver.resolve(item["id"])
+            res = await self.resolver.resolve(item["id"], codec=self._codec_override.get(item["id"]))
             item.update({k: res[k] for k in ("title", "channel", "channel_id")})
             if res["duration"]:
                 item["seconds"] = int(res["duration"])
@@ -119,15 +124,25 @@ class Player:
                     self.segments, self.skipped, self.up_next = [], set(), None
                     self._resume_attempts = 0
                     self._fallback_tried = False
+                    self._retried_load = False
             self.offset = 0.0 if res["live"] else max(0.0, start)
+            if self.offset > 0:
+                # Start audio and video at the same keyframe (keeps them in sync).
+                k = await keyframe_before(self.token, res, self.offset)
+                if k is None and len(res["inputs"]) > 1:
+                    _LOGGER.warning("Couldn't find a keyframe near %.1fs; audio may drift", self.offset)
+                self.offset = k if k is not None else self.offset
             self.last_pos = self.offset
+            # +10 ms so the seek lands on that keyframe, not the one before it
+            seek = self.offset + 0.01 if self.offset > 0 else 0.0
             url = (f"http://{self._stream_host()}:{PORT}/stream/{self.token}.{res['ext']}"
-                   f"?start={self.offset:.1f}&n={secrets.token_hex(3)}")
+                   f"?start={seek:.3f}&n={secrets.token_hex(3)}")
             self.content_id = url
             await self.cast.play(
                 url, f"video/{res['ext']}", res["title"], res["channel"], res["thumb"],
                 max(0.0, res["duration"] - self.offset), res["live"],
             )
+
         except Exception as exc:  # noqa: BLE001
             _LOGGER.exception("Could not play %s", item.get("id"))
             self.error = str(exc)
@@ -204,15 +219,28 @@ class Player:
         self.token = None  # forces a fresh lookup with the new settings
         await self._load(self.index, start=pos, new=False)
 
-    def _try_codec_fallback(self) -> bool:
-        """If the TV can't play VP9/AV1, switch this TV to H.264 once and retry."""
+    def _recover_failed_load(self, why: str) -> bool:
+        """The TV rejected the stream right at the start.
+
+        1st time: retry the same stream (switching videos can make the TV drop
+        one load). 2nd time: play THIS video in H.264 instead. Nothing is saved,
+        so the next video tries your chosen codec again.
+        """
         cur = self.current
-        if (not cur or self._fallback_tried or cur["codec"] == "H.264"
-                or self.last_pos > self.offset + 5 or not self.settings["device_uuid"]):
+        if not cur or self.loading or self.last_pos > self.offset + 5:
+            return False
+        if not self._retried_load:
+            self._retried_load = True
+            _LOGGER.warning("TV rejected the stream (%s), retrying once", why)
+            asyncio.get_running_loop().create_task(self.reload())
+            return True
+        if self._fallback_tried or cur["codec"] == "H.264":
             return False
         self._fallback_tried = True
-        self.settings.update_device(self.settings["device_uuid"], {"codec": "h264"})
-        self.say(f"Your TV couldn't play {cur['codec']}, switched it to H.264")
+        self._codec_override[cur["id"]] = "h264"
+        _LOGGER.warning("TV couldn't play %s %sp (%s), using H.264 for this video",
+                        cur["codec"], cur.get("height"), why)
+        self.say(f"Your TV couldn't play this video in {cur['codec']}, using H.264 for it")
         asyncio.get_running_loop().create_task(self.reload())
         return True
 
@@ -257,14 +285,17 @@ class Player:
                 self._load(self.index, start=self.last_pos, new=False))
         elif reason == "FINISHED":
             self._schedule_advance()
-        elif reason == "ERROR" and self._try_codec_fallback():
+        elif reason == "ERROR" and self._recover_failed_load("playback error"):
             pass
         elif reason == "ERROR":
             self.error = "The TV couldn't play this video."
             self.say(self.error)
 
     def on_load_failed(self, error_code) -> None:
-        if self._try_codec_fallback():
+        from pychromecast.controllers.media import MEDIA_PLAYER_ERROR_CODES
+        name = MEDIA_PLAYER_ERROR_CODES.get(error_code, "unknown")
+        _LOGGER.warning("TV reported LOAD_FAILED %s (%s)", error_code, name)
+        if self._recover_failed_load(f"error {error_code} {name}"):
             return
         self.error = f"The TV refused the stream (error {error_code})."
         self.say(self.error)
@@ -406,8 +437,10 @@ class Player:
             "duration": self.current["duration"] if self.current and cur else 0,
             "live": bool(self.current and self.current["live"]),
             "height": self.current.get("height") if self.current else None,
-            "stream": ({k: self.current.get(k) for k in ("height", "fps", "codec", "kbps")}
+            "stream": ({k: self.current.get(k) for k in
+                        ("height", "fps", "codec", "kbps", "used_account", "account_note")}
                        if self.current and cur else None),
+            "download_mbps": self.download_mbps(),
             "quality": self.settings["quality"],
             "volume": self.cast.volume if self.cast else None,
             "queue": self.queue,

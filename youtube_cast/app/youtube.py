@@ -338,6 +338,8 @@ class YouTube:
             f"{YT}/youtubei/v1/{endpoint}?prettyPrint=false",
             json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=15),
         ) as r:
+            if slot and r.cookies:
+                self.accounts.update_cookies(slot, {k: m.value for k, m in r.cookies.items()})
             data = await r.json(content_type=None)
             if r.status >= 400:
                 msg = (data.get("error") or {}).get("message") if isinstance(data, dict) else None
@@ -358,6 +360,38 @@ class YouTube:
                 }
         raise ValueError("YouTube didn't accept these cookies as signed in. "
                          "They may have expired. Export them again.")
+
+    async def check(self, slot: str) -> bool:
+        """Is this account's sign-in still accepted? Records the result."""
+        if not self.accounts.has(slot):
+            return False
+        try:
+            await self.whoami(self.accounts.cookie_dict(slot))
+        except ValueError:
+            self.accounts.set_status(slot, False, "YouTube no longer accepts this sign-in.")
+            return False
+        except Exception:  # noqa: BLE001 - network trouble isn't an expired sign-in
+            return True
+        self.accounts.set_status(slot, True)
+        return True
+
+    async def rotate(self, slot: str) -> None:
+        """Ask Google to rotate the session cookies, as an open browser tab does."""
+        cookies = self.accounts.cookie_dict(slot)
+        if not cookies:
+            return
+        try:
+            async with self.session.post(
+                "https://accounts.youtube.com/RotateCookies",
+                data='[000,"-0000000000000000000"]',
+                headers={"User-Agent": UA, "Content-Type": "application/json", "Origin": YT,
+                         "Cookie": "; ".join(f"{k}={v}" for k, v in cookies.items())},
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as r:
+                if r.status == 200 and r.cookies:
+                    self.accounts.update_cookies(slot, {k: m.value for k, m in r.cookies.items()})
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            pass
 
     # ---- feeds -----------------------------------------------------------
     async def feed(self, name: str, continuation: str | None = None) -> dict:

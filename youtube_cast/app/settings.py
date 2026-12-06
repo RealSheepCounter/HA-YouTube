@@ -75,6 +75,13 @@ class Settings:
                 self.data.update(json.loads(self.path.read_text()))
             except (OSError, ValueError):
                 pass
+        # 1.1.0: an earlier bug saved H.264 for a TV after any hiccup. Undo once.
+        if not self.data.get("_codec_reset_110"):
+            for prefs in self.data.get("devices", {}).values():
+                if prefs.get("codec") == "h264":
+                    prefs["codec"] = "vp9"
+            self.data["_codec_reset_110"] = True
+            self._save()
 
     def __getitem__(self, key: str):
         return self.data.get(key, DEFAULTS.get(key))
@@ -97,7 +104,10 @@ class Settings:
             if not check(value):
                 raise ValueError(f"Invalid value for {key}")
             self.data[key] = value
+        self._save()
+        return self.data
+
+    def _save(self) -> None:
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.data, indent=2))
         tmp.replace(self.path)
-        return self.data

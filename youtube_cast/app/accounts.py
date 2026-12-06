@@ -112,10 +112,54 @@ class Accounts:
             result[slot] = {"signed_in": self.has(slot), **meta}
         return result
 
-    def save(self, slot: str, cookies, profile: dict) -> None:
+    def save(self, slot: str, cookies, profile: dict, method: str = "cookies") -> None:
         self.cookie_file(slot).write_text(to_netscape(cookies))
         self.cookie_file(slot).chmod(0o600)
-        self._meta_file(slot).write_text(json.dumps({**profile, "added": int(time.time())}))
+        now = int(time.time())
+        self._meta_file(slot).write_text(json.dumps({
+            **profile, "added": now, "checked": now, "status": "ok", "method": method,
+        }))
+
+    def update_cookies(self, slot: str, updates: dict[str, str]) -> None:
+        """Store refreshed cookie values YouTube sent back (Set-Cookie), so the
+        session keeps rotating like it does in a real browser."""
+        path = self.cookie_file(slot)
+        updates = {k: v for k, v in updates.items() if v and v != "EXPIRED"}
+        if not path.exists() or not updates:
+            return
+        cookies = parse_cookies(path.read_text())
+        seen: set[str] = set()
+        changed = False
+        out = []
+        for domain, name, value, secure, exp in cookies:
+            if name in updates and domain.lstrip(".").endswith("youtube.com"):
+                seen.add(name)
+                if updates[name] != value:
+                    value, changed = updates[name], True
+            out.append((domain, name, value, secure, exp))
+        for name, value in updates.items():
+            if name not in seen:
+                out.append((".youtube.com", name, value, True, 0))
+                changed = True
+        if changed:
+            path.write_text(to_netscape(out))
+
+    def set_status(self, slot: str, ok: bool, note: str = "") -> None:
+        meta_file = self._meta_file(slot)
+        if not meta_file.exists():
+            return
+        try:
+            meta = json.loads(meta_file.read_text())
+        except ValueError:
+            meta = {}
+        meta.update({"status": "ok" if ok else "expired", "checked": int(time.time()), "note": note})
+        meta_file.write_text(json.dumps(meta))
+
+    def meta(self, slot: str) -> dict:
+        try:
+            return json.loads(self._meta_file(slot).read_text())
+        except (OSError, ValueError):
+            return {}
 
     def remove(self, slot: str) -> None:
         for p in (self.cookie_file(slot), self._meta_file(slot)):

@@ -8,6 +8,7 @@ ENTRYPOINT []
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         python3 python3-venv ffmpeg jq tini ca-certificates \
+        chromium xvfb x11vnc novnc fonts-liberation fonts-noto-color-emoji \
     && rm -rf /var/lib/apt/lists/*
 
 # The yt-dlp plugin version must match the provider server (2.0.2).

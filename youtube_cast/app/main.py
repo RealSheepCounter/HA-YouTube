@@ -5,16 +5,19 @@ import asyncio
 import logging
 import os
 import re
+import time
+from collections import deque
 from pathlib import Path
 
 import aiohttp
 from aiohttp import web
 
+from . import browser
 from .accounts import SLOTS, Accounts, CookieError, parse_cookies
 from .cast import CastManager
 from .player import Player, item_from_id
 from .settings import PORT, SPONSOR_CATEGORIES, Settings
-from .streams import CHUNK, Resolver, ffmpeg_args, probe_size
+from .streams import Resolver, ffmpeg_args, probe_size
 from .youtube import NeedsAccount, YouTube, make_item
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -24,7 +27,25 @@ STATIC = Path(__file__).parent / "static"
 INGRESS_IP = "172.30.32.2"   # Home Assistant's ingress proxy
 LOOPBACK = {"127.0.0.1", "::1"}
 DEV = os.environ.get("DEV") == "1"
+CHUNK = 2 * 1024 * 1024   # bytes per request to YouTube
+PARALLEL = 6              # requests in flight per stream (read-ahead)
 VIDEO_ID_RE = re.compile(r"(?:v=|youtu\.be/|shorts/|live/|embed/)([\w-]{11})|^([\w-]{11})$")
+
+
+NOVNC = Path("/usr/share/novnc")
+
+
+def cookie_map(cookies) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for domain, name, value, _s, _e in cookies:
+        if domain.lstrip(".").endswith("youtube.com") or name not in out:
+            out[name] = value
+    return out
+
+
+def browser_cookie_text(cookies) -> str:
+    from .accounts import to_netscape
+    return to_netscape(cookies)
 
 
 def video_id_from(text: str) -> str | None:
@@ -66,6 +87,10 @@ class App:
         self.resolver = Resolver(self.settings, self.accounts)
         self.player: Player | None = None
         self.cast: CastManager | None = None
+        self.procs: dict[tuple[str, float], set] = {}
+        self.browser = browser.BrowserSession()
+        self._speed: float | None = None
+        self._speed_at = 0.0
 
     def filter(self, page: dict) -> dict:
         hidden_channels = {c["id"] for c in self.settings["hidden_channels"]}
@@ -93,11 +118,13 @@ class App:
             timeout=aiohttp.ClientTimeout(total=None, sock_connect=10, sock_read=30))
         self.yt = YouTube(self.session, self.accounts)
         self.player = Player(self.settings, self.resolver, self.yt, self.session)
+        self.player.download_mbps = self.download_mbps
         loop = asyncio.get_running_loop()
         self.cast = CastManager(loop, self.player.on_media_status, self.player.on_load_failed)
         self.player.cast = self.cast
         await loop.run_in_executor(None, self.cast.start)
         self.player.start()
+        loop.create_task(self._keep_accounts_alive())
         if self.settings["device_uuid"]:
             loop.create_task(self._connect_saved())
 
@@ -107,7 +134,41 @@ class App:
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("Saved TV not reachable yet: %s", exc)
 
+    async def _keep_accounts_alive(self) -> None:
+        """Every 30 min: rotate cookies, re-check each sign-in, and refresh
+        browser-based sign-ins in the background (every 12 h, or when expired)."""
+        await asyncio.sleep(60)
+        while True:
+            for slot in SLOTS:
+                if not self.accounts.has(slot):
+                    continue
+                try:
+                    meta = self.accounts.meta(slot)
+                    stale = time.time() - meta.get("refreshed", meta.get("added", 0)) > 12 * 3600
+                    if (meta.get("method") == "browser" and browser.has_profile(slot)
+                            and (stale or meta.get("status") == "expired")):
+                        await self._refresh_from_browser(slot)
+                    else:
+                        await self.yt.rotate(slot)
+                    await self.yt.check(slot)
+                except Exception:  # noqa: BLE001
+                    _LOGGER.exception("Account keep-alive failed for %s", slot)
+            await asyncio.sleep(30 * 60)
+
+    async def _refresh_from_browser(self, slot: str) -> None:
+        cookies = await self.browser.refresh(slot)
+        if not cookies:
+            return
+        try:
+            cookies = parse_cookies(browser_cookie_text(cookies))
+        except CookieError:
+            return
+        profile = await self.yt.whoami(cookie_map(cookies))
+        self.accounts.save(slot, cookies, {**profile, "refreshed": int(time.time())}, method="browser")
+        _LOGGER.info("Refreshed %s account sign-in from its browser profile", slot)
+
     async def cleanup(self, app: web.Application) -> None:
+        await self.browser.stop()
         if self.cast:
             await asyncio.get_running_loop().run_in_executor(None, self.cast.stop)
         if self.session:
@@ -214,6 +275,7 @@ class App:
         return web.json_response({
             "settings": self.settings.data,
             "accounts": self.accounts.info(),
+            "browser_signin": browser.available(),
             "sponsor_categories": SPONSOR_CATEGORIES,
         })
 
@@ -274,23 +336,78 @@ class App:
             if domain.lstrip(".").endswith("youtube.com") or name not in cookie_map:
                 cookie_map[name] = value
         profile = await self.yt.whoami(cookie_map)
+        return await self._finish_account(slot, cookies, profile, "cookies")
+
+    async def _finish_account(self, slot: str, cookies, profile: dict, method: str) -> web.Response:
         other = "playback" if slot == "browse" else "browse"
         other_info = self.accounts.info()[other]
         warning = None
         if other_info.get("signed_in") and other_info.get("handle") == profile.get("handle"):
             warning = ("This is the same account as your other slot. Use a separate "
                        "account for playback to keep your main account safe.")
-        self.accounts.save(slot, cookies, profile)
+        self.accounts.save(slot, cookies, {**profile, "refreshed": int(time.time())}, method)
         return web.json_response({"accounts": self.accounts.info(), "warning": warning})
+
+    # ---- built-in sign-in browser -------------------------------------------------
+    async def signin_start(self, request: web.Request) -> web.Response:
+        slot = request.match_info["slot"]
+        if slot not in SLOTS:
+            raise ValueError("Unknown account")
+        await self.browser.start(slot)
+        return web.json_response({"ok": True})
+
+    async def signin_finish(self, request: web.Request) -> web.Response:
+        slot = request.match_info["slot"]
+        if slot not in SLOTS or self.browser.slot != slot:
+            raise ValueError("The sign-in window isn't open. Start again.")
+        await self.browser.stop()   # Chromium writes its cookies to disk on close
+        loop = asyncio.get_running_loop()
+        raw = await loop.run_in_executor(None, self.browser.read_cookies, slot)
+        try:
+            cookies = parse_cookies(browser_cookie_text(raw))
+        except CookieError:
+            raise ValueError("That window wasn't signed in to YouTube yet. Click Sign in again, "
+                             "finish signing in until YouTube's home page shows, then click Done.")
+        profile = await self.yt.whoami(cookie_map(cookies))
+        return await self._finish_account(slot, cookies, profile, "browser")
+
+    async def signin_cancel(self, request: web.Request) -> web.Response:
+        await self.browser.stop()
+        return web.json_response({"ok": True})
+
+    async def vnc_ws(self, request: web.Request) -> web.StreamResponse:
+        if not (self.browser.running and self.browser.interactive):
+            raise web.HTTPNotFound()
+        ws = web.WebSocketResponse(protocols=("binary",), max_msg_size=0)
+        await ws.prepare(request)
+        try:
+            await browser.bridge_vnc(ws)
+        except OSError:
+            pass
+        return ws
 
     async def remove_account(self, request: web.Request) -> web.Response:
         slot = request.match_info["slot"]
         if slot not in SLOTS:
             raise ValueError("Unknown account")
         self.accounts.remove(slot)
+        if browser.profile(slot).exists():
+            import shutil
+            await asyncio.get_running_loop().run_in_executor(
+                None, lambda: shutil.rmtree(browser.profile(slot), ignore_errors=True))
         return web.json_response({"accounts": self.accounts.info()})
 
     # ---- streaming ------------------------------------------------------------
+    def _register_proc(self, token: str, start: float, proc) -> None:
+        """The TV plays one stream at a time: when it opens a new one, stop the
+        ffmpeg processes feeding older videos (or an older seek position)."""
+        for (tok, st), procs in list(self.procs.items()):
+            if (tok, st) != (token, start):
+                for old in procs:
+                    if old.returncode is None:
+                        old.kill()
+        self.procs.setdefault((token, start), set()).add(proc)
+
     async def stream(self, request: web.Request) -> web.StreamResponse:
         token, ext = request.match_info["token"], request.match_info["ext"]
         res = self.player.streams.get(token)
@@ -310,6 +427,7 @@ class App:
         proc = await asyncio.create_subprocess_exec(
             *ffmpeg_args(token, res, start, self.settings.device()["audio_delay_ms"]),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        self._register_proc(token, start, proc)
         errors: list[bytes] = []
 
         async def read_err():
@@ -334,11 +452,91 @@ class App:
                 proc.kill()
             await proc.wait()
             await err_task
+            procs = self.procs.get((token, start))
+            if procs:
+                procs.discard(proc)
+                if not procs:
+                    self.procs.pop((token, start), None)
             if errors and proc.returncode not in (0, -9):
                 _LOGGER.warning("ffmpeg: %s", b"".join(errors).decode(errors="replace").strip())
         return resp
 
+    async def _fetch_range(self, inp: dict, start: int, end: int) -> bytes:
+        """One range request to YouTube, with retries. Records download speed."""
+        last: Exception | None = None
+        for attempt in range(4):
+            t0 = time.monotonic()
+            try:
+                async with self.session.get(
+                    inp["url"], headers={**inp["headers"], "Range": f"bytes={start}-{end}"},
+                    timeout=aiohttp.ClientTimeout(total=60, sock_read=20),
+                ) as up:
+                    if up.status not in (200, 206):
+                        raise RuntimeError(f"YouTube returned HTTP {up.status}")
+                    data = await up.read()
+                self._record_speed(len(data), time.monotonic() - t0)
+                if len(data) >= end - start + 1 or not data:
+                    return data
+                # Short read: fetch the rest.
+                return data + await self._fetch_range(inp, start + len(data), end)
+            except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as exc:
+                last = exc
+                await asyncio.sleep(0.5 * (attempt + 1))
+        raise RuntimeError(f"Stream download failed: {last}")
+
+    def _record_speed(self, nbytes: int, seconds: float) -> None:
+        if seconds <= 0 or nbytes < 256 * 1024:
+            return
+        mbps = nbytes * 8 / seconds / 1e6
+        self._speed = mbps if self._speed is None else self._speed * 0.7 + mbps * 0.3
+        self._speed_at = time.monotonic()
+
+    async def diagnostics(self, request: web.Request) -> web.Response:
+        """Everything that decides which resolutions YouTube hands out."""
+        out: dict = {}
+
+        async def cmd(*args: str) -> str:
+            try:
+                p = await asyncio.create_subprocess_exec(
+                    *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+                o, _ = await asyncio.wait_for(p.communicate(), 15)
+                return o.decode(errors="replace").strip().splitlines()[0] if o else "?"
+            except Exception as exc:  # noqa: BLE001
+                return f"not available ({exc.__class__.__name__})"
+
+        try:
+            from importlib.metadata import version
+            out["yt_dlp"] = version("yt-dlp")
+        except Exception:  # noqa: BLE001
+            out["yt_dlp"] = "?"
+        try:
+            from importlib.metadata import version
+            out["yt_dlp_ejs"] = version("yt-dlp-ejs")
+        except Exception:  # noqa: BLE001
+            out["yt_dlp_ejs"] = "missing (YouTube's JS challenges can't be solved)"
+        out["node"] = await cmd("node", "--version")
+        out["ffmpeg"] = await cmd("ffmpeg", "-version")
+        base = os.environ.get("BGUTIL_URL", "http://127.0.0.1:4416")
+        try:
+            async with self.session.get(f"{base}/ping", timeout=aiohttp.ClientTimeout(total=5)) as r:
+                out["po_tokens"] = f"running ({(await r.json()).get('version', 'ok')})"
+        except Exception as exc:  # noqa: BLE001
+            out["po_tokens"] = f"not reachable ({exc.__class__.__name__})"
+        out["extraction"] = await asyncio.get_running_loop().run_in_executor(
+            None, self.resolver.diagnose)
+        mbps = self.download_mbps()
+        out["download_mbps"] = round(mbps) if mbps else None
+        out["quality"] = self.settings.data.get("quality")
+        return web.json_response(out)
+
+    def download_mbps(self) -> float | None:
+        if self._speed is None or time.monotonic() - self._speed_at > 30:
+            return None
+        return round(self._speed, 1)
+
     async def raw(self, request: web.Request) -> web.StreamResponse:
+        """Range-capable proxy of one YouTube stream for ffmpeg. Reads ahead
+        with several requests in flight so the TV never waits on YouTube."""
         res = self.player.streams.get(request.match_info["token"])
         idx = int(request.match_info["idx"])
         if not res or idx >= len(res["inputs"]):
@@ -369,26 +567,25 @@ class App:
         await resp.prepare(request)
         if request.method == "HEAD":
             return resp
-        pos = start
-        retries = 0
+
+        loop = asyncio.get_running_loop()
+        pending: deque[asyncio.Task] = deque()
+        next_fetch = start
         try:
-            while pos <= end and retries < 5:
-                chunk_end = min(pos + CHUNK - 1, end)
-                async with self.session.get(
-                    inp["url"], headers={**inp["headers"], "Range": f"bytes={pos}-{chunk_end}"},
-                ) as up:
-                    if up.status not in (200, 206):
-                        _LOGGER.warning("YouTube refused stream chunk: HTTP %s", up.status)
-                        break
-                    async for data in up.content.iter_chunked(64 * 1024):
-                        await resp.write(data)
-                        pos += len(data)
-                    if pos <= chunk_end:  # upstream closed early, retry from pos
-                        retries += 1
-                    else:
-                        retries = 0
+            while pending or next_fetch <= end:
+                while len(pending) < PARALLEL and next_fetch <= end:
+                    chunk_end = min(next_fetch + CHUNK - 1, end)
+                    pending.append(loop.create_task(self._fetch_range(inp, next_fetch, chunk_end)))
+                    next_fetch = chunk_end + 1
+                data = await pending.popleft()
+                await resp.write(data)
         except (ConnectionResetError, asyncio.CancelledError):
             pass
+        except RuntimeError as exc:
+            _LOGGER.warning("%s", exc)
+        finally:
+            for task in pending:
+                task.cancel()
         return resp
 
 
@@ -409,11 +606,18 @@ def build_app() -> web.Application:
     r.add_post("/api/control", a.control)
     r.add_get("/api/settings", a.get_settings)
     r.add_post("/api/settings", a.save_settings)
+    r.add_get("/api/diagnostics", a.diagnostics)
     r.add_get("/api/devices", a.devices)
     r.add_post("/api/devices/select", a.select_device)
     r.add_post("/api/devices/prefs", a.device_prefs)
     r.add_post("/api/accounts/{slot}", a.save_account)
     r.add_delete("/api/accounts/{slot}", a.remove_account)
+    r.add_post("/api/signin/{slot}/start", a.signin_start)
+    r.add_post("/api/signin/{slot}/finish", a.signin_finish)
+    r.add_post("/api/signin/cancel", a.signin_cancel)
+    r.add_get("/vnc/ws", a.vnc_ws)
+    if NOVNC.is_dir():
+        r.add_static("/novnc", NOVNC, follow_symlinks=True)
     r.add_get(r"/stream/{token}.{ext:mp4|webm}", a.stream)
     r.add_get("/raw/{token}/{idx:\\d+}", a.raw)
     return app

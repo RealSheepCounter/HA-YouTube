@@ -1,0 +1,4 @@
+aiohttp>=3.9
+PyChromecast>=14.0
+zeroconf>=0.132
+yt-dlp[default]
